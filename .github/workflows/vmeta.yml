@@ -14,8 +14,8 @@ jobs:
         compiler: [g++-15, clang++-20]
         config: [Debug, Release]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install pinned CMake and C++26 toolchains
@@ -43,8 +43,8 @@ jobs:
       matrix:
         config: [Debug, Release]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: ilammy/msvc-dev-cmd@v1
@@ -63,7 +63,7 @@ jobs:
           }
           'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Cache Boost dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:\vcpkg\installed
           key: vstd-cxx26-windows-2022-clang-cl-20.1.8-x64-windows-${{ hashFiles('.github/workflows/vmeta.yml') }}
@@ -98,7 +98,7 @@ jobs:
       matrix:
         sanitizer: ['address,undefined', 'thread']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y g++-15 libboost-filesystem-dev libsdl2-dev
       - name: Configure sanitizer address-space compatibility
         if: matrix.sanitizer == 'thread'
@@ -128,3 +128,35 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           TSAN_OPTIONS: halt_on_error=1
+
+  sdl3-runtime:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install toolchain
+        run: |
+          python -m pip install --disable-pip-version-check cmake==4.3.1
+          sudo apt-get update
+          sudo apt-get install -y g++-15 clang-format-20 ninja-build libboost-filesystem-dev
+      - name: Build pinned SDL3
+        run: |
+          curl --fail --location --retry 3 https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz -o "$RUNNER_TEMP/SDL3.tar.gz"
+          echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  $RUNNER_TEMP/SDL3.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/SDL3.tar.gz" -C "$RUNNER_TEMP"
+          cmake -S "$RUNNER_TEMP/SDL3-3.4.22" -B "$RUNNER_TEMP/sdl3-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl3-install" \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_UNIX_CONSOLE_BUILD=ON
+          cmake --build "$RUNNER_TEMP/sdl3-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/sdl3-build"
+      - name: Configure SDL3 runtime
+        run: >-
+          cmake -S . -B build-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-15 -DCLANG_FORMAT_EXE=clang-format-20
+          -DVSTD_REQUIRE_SDL3_TESTS=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl3-install"
+      - run: cmake --build build-sdl3 --target format-check
+      - run: cmake --build build-sdl3 --target vruntime_sdl3_regressions vtask_sdl3_eventloop_tests --parallel 2
+      - run: ctest --test-dir build-sdl3 -R 'vruntime_sdl3_regressions|vtask_sdl3_eventloop_tests' --output-on-failure
