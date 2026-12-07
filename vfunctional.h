@@ -163,10 +163,6 @@ template <typename Return, typename Container, typename Func> auto map_reduce(Co
     for (auto val : container)
     {
         auto bucket = f(val);
-        if (ret.find(bucket) == ret.end())
-        {
-            ret[bucket] = std::set<typename Container::value_type>();
-        }
         ret[bucket].insert(val);
     }
     return ret;

@@ -131,6 +131,24 @@ T any_cast(const std::any& value)
 }
 
 template <typename T>
+    requires(!std::is_reference_v<T>)
+T any_cast(std::any&& value)
+{
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, std::any>)
+    {
+        return std::move(value);
+    }
+    else
+    {
+        if (auto exact = std::any_cast<std::remove_cv_t<T>>(&value))
+        {
+            return std::move(*exact);
+        }
+        return std::any_cast<T>(detail::registry().convert(typeid(T), value));
+    }
+}
+
+template <typename T>
     requires(std::is_lvalue_reference_v<T>)
 T any_cast(std::any& value)
 {
