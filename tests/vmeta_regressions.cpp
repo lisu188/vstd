@@ -1,5 +1,6 @@
 #include "vmeta.h"
 #include <atomic>
+#include <concepts>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -145,6 +146,34 @@ struct Derived : Middle
         return 3;
     }
 };
+struct InheritedMetadata : Derived
+{
+};
+template <typename T> struct Wrapper : T
+{
+    V_META_NAMED(Wrapper<T>, T, "Wrapper<" + T::static_meta()->name() + ">")
+};
+
+template <typename T>
+concept OwnMetadata = requires {
+    typename T::meta_type;
+    typename T::meta_base_type;
+    requires std::same_as<T, typename T::meta_type>;
+};
+
+static_assert(OwnMetadata<Base>);
+static_assert(OwnMetadata<Middle>);
+static_assert(OwnMetadata<Derived>);
+static_assert(OwnMetadata<Wrapper<Derived>>);
+static_assert(!OwnMetadata<InheritedMetadata>);
+static_assert(!OwnMetadata<vstd::meta::empty>);
+static_assert(std::same_as<Base::meta_base_type, vstd::meta::empty>);
+static_assert(std::same_as<Middle::meta_base_type, Base>);
+static_assert(std::same_as<Derived::meta_base_type, Middle>);
+static_assert(std::same_as<Wrapper<Derived>::meta_base_type, Derived>);
+static_assert(std::same_as<Wrapper<Derived>::meta_base_type::meta_base_type::meta_base_type, Base>);
+static_assert(std::same_as<InheritedMetadata::meta_type, Derived>);
+
 struct Collision
 {
     V_META(Collision, vstd::meta::empty, V_METHOD(Collision, f, int, int), V_METHOD(Collision, f, int, const int&))
@@ -350,6 +379,20 @@ void objects()
     CHECK(vstd::meta::index()->at("Entry") == alpha::Entry::static_meta());
 }
 
+void type_hierarchy()
+{
+    auto wrapped = std::make_shared<Wrapper<Derived>>();
+    auto metadata = wrapped->meta();
+    CHECK(metadata->name() == "Wrapper<Derived>");
+    CHECK(metadata->inherits("Derived"));
+    CHECK(metadata->inherits("Middle"));
+    CHECK(metadata->inherits("Base"));
+    CHECK(Wrapper<Base>::static_meta()->name() == "Wrapper<Base>");
+    CHECK(Wrapper<Base>::static_meta() != metadata);
+    CHECK(vstd::any_cast<std::shared_ptr<Base>>(std::any(wrapped)) == wrapped);
+    CHECK(metadata->invoke_method<int>("id", wrapped) == 3);
+}
+
 template <std::size_t... I> void concurrent(std::index_sequence<I...>)
 {
     std::atomic<bool> ready = false;
@@ -397,6 +440,7 @@ int main()
         references();
         dynamic_state();
         objects();
+        type_hierarchy();
         std::cout
             << "PASS: vmeta lifetime, any, inheritance, state, constraints, names, nulls and concurrent registration\n";
     }

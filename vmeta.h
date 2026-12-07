@@ -1,6 +1,6 @@
 /*
  * MIT License
- * Copyright (c) 2021 Andrzej Lis
+ * Copyright (c) 2021-2026 Andrzej Lis
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
  * documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
@@ -817,6 +817,8 @@ template <typename Derived, typename Super> void register_meta_base_conversion()
     }                                                                                                                  \
                                                                                                                        \
   public:                                                                                                              \
+    using meta_type = CLASS;                                                                                           \
+    using meta_base_type = SUPER;                                                                                      \
     static std::shared_ptr<vstd::meta> static_meta()                                                                   \
     {                                                                                                                  \
         static std::shared_ptr<vstd::meta> _static_meta = []                                                           \
