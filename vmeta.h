@@ -106,6 +106,10 @@ class property
     virtual std::string name() const = 0;
     virtual std::any get(const std::any& object) const = 0;
     virtual void set(const std::any& object, const std::any& value) = 0;
+    virtual void set(const std::any& object, std::any&& value)
+    {
+        set(object, static_cast<const std::any&>(value));
+    }
     virtual std::type_index object_type() const = 0;
     virtual std::type_index value_type() const = 0;
 };
@@ -113,6 +117,23 @@ using property_map = std::unordered_map<std::string, std::shared_ptr<property>>;
 using method_map = std::unordered_map<method_signature, std::shared_ptr<method>, method_signature_hash>;
 namespace detail
 {
+template <typename Map> class meta_snapshot
+{
+    std::shared_ptr<const Map> _cached;
+    std::optional<Map> _owned;
+
+  public:
+    explicit meta_snapshot(std::shared_ptr<const Map> cached) : _cached(std::move(cached)) {}
+    meta_snapshot(const Map& dynamic, const Map& cached) : _owned(std::in_place, dynamic)
+    {
+        _owned->insert(cached.begin(), cached.end());
+    }
+    const Map& values() const
+    {
+        return _cached ? *_cached : *_owned;
+    }
+};
+
 template <typename Map> class dynamic_map : public Map
 {
   public:
@@ -350,7 +371,7 @@ class property_impl : public property
     property_impl(std::string name, Getter getter, Setter setter) : _name(std::move(name))
     {
         _getter = [getter](ObjectType* object) -> PropertyType { return std::invoke(getter, object); };
-        _setter = [setter](ObjectType* object, PropertyType value) { std::invoke(setter, object, value); };
+        _setter = [setter](ObjectType* object, PropertyType value) { std::invoke(setter, object, std::move(value)); };
     }
     std::string name() const override
     {
@@ -363,6 +384,10 @@ class property_impl : public property
     void set(const std::any& object, const std::any& value) override
     {
         _setter(object_from_any(object).get(), vstd::any_cast<PropertyType>(value));
+    }
+    void set(const std::any& object, std::any&& value) override
+    {
+        _setter(object_from_any(object).get(), vstd::any_cast<PropertyType>(std::move(value)));
     }
     std::type_index object_type() const override
     {
@@ -383,6 +408,7 @@ class dynamic_property_impl : public property
   public:
     explicit dynamic_property_impl(std::string name) : _name(std::move(name)) {}
     dynamic_property_impl(std::string name, const PropertyType& value) : _name(std::move(name)), _value(value) {}
+    dynamic_property_impl(std::string name, PropertyType&& value) : _name(std::move(name)), _value(std::move(value)) {}
     std::shared_ptr<property> clone() const override
     {
         return std::make_shared<dynamic_property_impl>(*this);
@@ -398,6 +424,10 @@ class dynamic_property_impl : public property
     void set(const std::any&, const std::any& value) override
     {
         _value = vstd::any_cast<PropertyType>(value);
+    }
+    void set(const std::any&, std::any&& value) override
+    {
+        _value = vstd::any_cast<PropertyType>(std::move(value));
     }
     std::type_index object_type() const override
     {
@@ -460,53 +490,103 @@ class meta
         }
     }
     std::string _name;
-    property_map _props;
-    method_map _methods;
+    std::shared_ptr<const property_map> _props;
+    std::shared_ptr<const method_map> _methods;
     std::shared_ptr<meta> _super;
-    void _add() {}
-    template <typename... Args> void _add(std::shared_ptr<property> prop, Args... props)
+    struct static_maps
     {
-        if (!prop || !_props.emplace(prop->name(), prop).second)
+        std::shared_ptr<const property_map> properties;
+        std::shared_ptr<const method_map> methods;
+        bool operator==(const static_maps&) const = default;
+    };
+    struct static_cache
+    {
+        std::mutex mutex;
+        static_maps parent;
+        static_maps value;
+    };
+    std::shared_ptr<static_cache> _cache;
+    static void _add_one(property_map& props, method_map&, std::shared_ptr<property> prop)
+    {
+        if (!prop || !props.emplace(prop->name(), std::move(prop)).second)
         {
             throw std::invalid_argument("vstd::meta: duplicate or null property registration");
         }
-        _add(props...);
-    };
-    template <typename... Args> void _add(std::shared_ptr<method> meth, Args... props)
+    }
+    static void _add_one(property_map&, method_map& methods, std::shared_ptr<method> meth)
     {
-        if (!meth || !_methods.emplace(meth->signature(), meth).second)
+        if (!meth || !methods.emplace(meth->signature(), std::move(meth)).second)
         {
             throw std::invalid_argument("vstd::meta: duplicate method signature (cv/ref overloads are not distinct)");
         }
-        _add(props...);
-    };
-    template <typename... Args> void _add(vstd::meta::empty, Args... props)
+    }
+    static void _add_one(property_map&, method_map&, vstd::meta::empty) {}
+    template <typename Descriptor>
+    static void _add_owned(property_map& props, method_map& methods, Descriptor& descriptor)
     {
-        _add(props...);
-    };
+        if constexpr (requires { _add_one(props, methods, std::move(descriptor)); })
+        {
+            _add_one(props, methods, std::move(descriptor));
+        }
+        else
+        {
+            _add_one(props, methods, descriptor);
+        }
+    }
     std::shared_ptr<property> _find_static_property(const std::string& name) const
     {
-        if (auto prop = _props.find(name); prop != _props.end())
+        if (_props)
         {
-            return prop->second;
+            if (auto prop = _props->find(name); prop != _props->end())
+            {
+                return prop->second;
+            }
         }
-        if (_super)
-        {
-            return _super->_find_static_property(name);
-        }
-        return nullptr;
+        return _super ? _super->_find_static_property(name) : nullptr;
     }
     std::shared_ptr<method> _find_static_method(const method_signature& signature) const
     {
-        if (auto method = _methods.find(signature); method != _methods.end())
+        if (_methods)
         {
-            return method->second;
+            if (auto method = _methods->find(signature); method != _methods->end())
+            {
+                return method->second;
+            }
         }
-        if (_super)
+        return _super ? _super->_find_static_method(signature) : nullptr;
+    }
+    static_maps _static_maps() const
+    {
+        const auto cache = _cache;
+        if (!cache)
         {
-            return _super->_find_static_method(signature);
+            static const static_maps empty{std::make_shared<const property_map>(),
+                                           std::make_shared<const method_map>()};
+            return empty;
         }
-        return nullptr;
+        auto parent = _super ? _super->_static_maps() : static_maps{};
+        static_maps previous;
+        static_maps previous_parent;
+        static_maps result;
+        {
+            std::lock_guard lock(cache->mutex);
+            if (!cache->value.properties || cache->parent != parent)
+            {
+                static_maps updated{_props, _methods};
+                if (parent.properties)
+                {
+                    auto properties = std::make_shared<property_map>(*_props);
+                    auto methods = std::make_shared<method_map>(*_methods);
+                    properties->insert(parent.properties->begin(), parent.properties->end());
+                    methods->insert(parent.methods->begin(), parent.methods->end());
+                    updated = {std::move(properties), std::move(methods)};
+                }
+                previous = std::exchange(cache->value, std::move(updated));
+                previous_parent = std::exchange(cache->parent, std::move(parent));
+            }
+            result = cache->value;
+        }
+        return result;
     }
     template <typename ObjectType>
     std::shared_ptr<property> _get_property_object(const std::shared_ptr<ObjectType>& ob, const std::string& name) const
@@ -551,57 +631,55 @@ class meta
         (result.emplace_back(args), ...);
         return result;
     }
-    template <typename ObjectType> property_map _collect_properties(const std::shared_ptr<ObjectType>& ob) const
+    detail::meta_snapshot<property_map> _collect_properties(const property_map& dynamic_props) const
     {
-        validate_object(ob);
-        property_map collected;
-        for (const auto& [name, property] : ob->dynamic_props())
+        auto properties = _static_maps().properties;
+        if (dynamic_props.empty())
         {
-            collected.emplace(name, property);
+            return detail::meta_snapshot<property_map>(std::move(properties));
         }
-        _collect_static_properties(collected);
-        return collected;
+        return detail::meta_snapshot<property_map>(dynamic_props, *properties);
     }
-    void _collect_static_properties(property_map& collected) const
+    detail::meta_snapshot<method_map> _collect_methods(const method_map& dynamic_methods) const
     {
-        for (const auto& [name, property] : _props)
+        auto methods = _static_maps().methods;
+        if (dynamic_methods.empty())
         {
-            collected.emplace(name, property);
+            return detail::meta_snapshot<method_map>(std::move(methods));
         }
-        if (_super)
-        {
-            _super->_collect_static_properties(collected);
-        }
+        return detail::meta_snapshot<method_map>(dynamic_methods, *methods);
     }
-    template <typename ObjectType> method_map _collect_methods(const std::shared_ptr<ObjectType>& ob) const
+    template <typename ObjectType, typename PropertyType, typename ValueType>
+    void _set_dynamic_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, ValueType&& p) const
     {
-        validate_object(ob);
-        method_map collected;
-        for (const auto& [signature, method] : ob->dynamic_methods())
+        validate_object(t);
+        auto& dynamic_props = t->dynamic_props();
+        auto prop_it = dynamic_props.find(prop);
+        if (prop_it == dynamic_props.end())
         {
-            collected.emplace(signature, method);
+            auto initialized = std::make_shared<detail::dynamic_property_impl<ObjectType, PropertyType>>(
+                prop, std::forward<ValueType>(p));
+            dynamic_props.emplace(prop, std::move(initialized));
+            return;
         }
-        _collect_static_methods(collected);
-        return collected;
-    }
-    void _collect_static_methods(method_map& collected) const
-    {
-        for (const auto& [signature, method] : _methods)
+        if (prop_it->second->value_type() != std::type_index(typeid(PropertyType)))
         {
-            collected.emplace(signature, method);
+            throw std::invalid_argument("vstd::meta: dynamic property type mismatch: " + prop);
         }
-        if (_super)
-        {
-            _super->_collect_static_methods(collected);
-        }
+        prop_it->second->set(t, std::forward<ValueType>(p));
     }
 
   public:
     template <typename... Args>
     meta(std::string name, std::shared_ptr<meta> super, Args... props)
-        : _name(std::move(name)), _super(std::move(super))
+        : _name(std::move(name)), _super(std::move(super)), _cache(std::make_shared<static_cache>())
     {
-        _add(props...);
+        auto properties = std::make_shared<property_map>();
+        auto methods = std::make_shared<method_map>();
+        (_add_owned(*properties, *methods, props), ...);
+        _props = std::move(properties);
+        _methods = std::move(methods);
+        _static_maps();
     }
     std::shared_ptr<meta> super() const
     {
@@ -645,25 +723,24 @@ class meta
     void set_dynamic_property(const std::string& prop, const std::shared_ptr<ObjectType>& t,
                               const PropertyType& p) const
     {
-        validate_object(t);
-        auto& dynamic_props = t->dynamic_props();
-        auto prop_it = dynamic_props.find(prop);
-        if (prop_it == dynamic_props.end())
-        {
-            auto initialized = std::make_shared<detail::dynamic_property_impl<ObjectType, PropertyType>>(prop, p);
-            dynamic_props.emplace(prop, std::move(initialized));
-            return;
-        }
-        if (prop_it->second->value_type() != std::type_index(typeid(PropertyType)))
-        {
-            throw std::invalid_argument("vstd::meta: dynamic property type mismatch: " + prop);
-        }
-        prop_it->second->set(t, p);
+        _set_dynamic_property<ObjectType, PropertyType>(prop, t, p);
+    }
+    template <typename ObjectType, typename PropertyType>
+        requires(detail::MetaPropertyValue<PropertyType> && !std::is_const_v<PropertyType>)
+    void set_dynamic_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, PropertyType&& p) const
+    {
+        _set_dynamic_property<ObjectType, PropertyType>(prop, t, std::move(p));
     }
     template <typename ObjectType, typename PropertyType>
     void set_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, const PropertyType& p) const
     {
         _get_property_object(t, prop)->set(t, p);
+    }
+    template <typename ObjectType, typename PropertyType>
+        requires(detail::MetaPropertyValue<PropertyType> && !std::is_const_v<PropertyType>)
+    void set_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, PropertyType&& p) const
+    {
+        _get_property_object(t, prop)->set(t, std::move(p));
     }
     template <typename ReturnType, typename ObjectType, typename... ArgumentTypes>
         requires std::same_as<ReturnType, void>
@@ -705,8 +782,10 @@ class meta
     template <typename ObjectType>
     std::shared_ptr<std::set<std::shared_ptr<vstd::property>>> properties(const std::shared_ptr<ObjectType>& ob) const
     {
+        validate_object(ob);
         auto props = std::make_shared<std::set<std::shared_ptr<vstd::property>>>();
-        for (const auto& [name, property] : _collect_properties(ob))
+        const auto collected = _collect_properties(ob->dynamic_props());
+        for (const auto& [name, property] : collected.values())
         {
             props->insert(property);
         }
@@ -715,7 +794,9 @@ class meta
     template <typename ObjectType, typename PropertyCallback>
     void for_properties(const std::shared_ptr<ObjectType>& ob, PropertyCallback propertyCallback) const
     {
-        for (const auto& [name, property] : _collect_properties(ob))
+        validate_object(ob);
+        const auto collected = _collect_properties(ob->dynamic_props());
+        for (const auto& [name, property] : collected.values())
         {
             if (propertyCallback(property))
             {
@@ -741,8 +822,10 @@ class meta
     template <typename ObjectType>
     std::shared_ptr<std::set<std::shared_ptr<vstd::method>>> methods(const std::shared_ptr<ObjectType>& ob) const
     {
+        validate_object(ob);
         auto meths = std::make_shared<std::set<std::shared_ptr<vstd::method>>>();
-        for (const auto& [signature, method] : _collect_methods(ob))
+        const auto collected = _collect_methods(ob->dynamic_methods());
+        for (const auto& [signature, method] : collected.values())
         {
             meths->insert(method);
         }
@@ -751,7 +834,9 @@ class meta
     template <typename ObjectType, typename MethodCallback>
     void for_methods(const std::shared_ptr<ObjectType>& ob, MethodCallback methodCallback) const
     {
-        for (const auto& [signature, method] : _collect_methods(ob))
+        validate_object(ob);
+        const auto collected = _collect_methods(ob->dynamic_methods());
+        for (const auto& [signature, method] : collected.values())
         {
             if (methodCallback(method))
             {

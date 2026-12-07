@@ -18,6 +18,10 @@
  */
 #include "veventloop.h"
 
+#if SDL_MAJOR_VERSION >= 3
+#include <SDL3/SDL_main.h>
+#endif
+
 #include <cassert>
 #include <memory>
 #include <string_view>
@@ -265,7 +269,11 @@ void eventDisconnectSkipsSnapshottedCallback()
 {
     auto loop = std::make_shared<loop_type>();
     const auto eventType = SDL_RegisterEvents(1);
+#if SDL_MAJOR_VERSION >= 3
+    assert(eventType != 0);
+#else
     assert(eventType != static_cast<Uint32>(-1));
+#endif
     int calls = 0;
     loop_type::connection second;
     auto first = loop->connectEventCallback(
@@ -337,6 +345,27 @@ void repostedTasksStayWithinBatchBudget()
         assert(calls == iteration + 1);
         assert(loop->getPendingTaskCount() == (iteration < 127 ? 1 : 0));
     }
+}
+
+void quitEventLatchesAndResets()
+{
+    auto loop = std::make_shared<loop_type>();
+    int frames = 0;
+    auto connection = loop->connectFrameCallback([&](int) { ++frames; });
+    SDL_Event event{};
+#if SDL_MAJOR_VERSION >= 3
+    event.type = SDL_EVENT_QUIT;
+#else
+    event.type = SDL_QUIT;
+#endif
+    assert(SDL_PushEvent(&event) == 1);
+    assert(!loop->runFrame());
+    assert(loop->quitRequested());
+    assert(frames == 0);
+    loop->resetQuit();
+    loop->setFps(1000000);
+    assert(loop->runFrame());
+    assert(frames == 1);
 }
 
 void dispatchDoesNotCopyRegisteredCallables()
@@ -419,6 +448,7 @@ int main(int argc, char** argv)
         connectionDoesNotRetainDestroyedLoopCallbacks();
         repostedTasksStayWithinBatchBudget();
         dispatchDoesNotCopyRegisteredCallables();
+        quitEventLatchesAndResets();
         rescheduledDeferredTasksStayWithinBatchBudget();
     }
 }

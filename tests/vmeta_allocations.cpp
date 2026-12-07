@@ -24,12 +24,26 @@ void operator delete(void* memory, std::size_t) noexcept
 }
 struct AllocationSubject
 {
-    V_META(AllocationSubject, vstd::meta::empty, V_METHOD(AllocationSubject, add, int, int))
+    V_META(AllocationSubject, vstd::meta::empty, V_METHOD(AllocationSubject, add, int, int),
+           V_PROPERTY(AllocationSubject, int, value, getValue, setValue))
   public:
+    int value = 0;
     int add(int value)
     {
         return value + 1;
     }
+    int getValue() const
+    {
+        return value;
+    }
+    void setValue(int input)
+    {
+        value = input;
+    }
+};
+struct InheritedAllocationSubject : AllocationSubject
+{
+    V_META(InheritedAllocationSubject, AllocationSubject)
 };
 int main()
 {
@@ -47,5 +61,19 @@ int main()
     }
     const auto total = allocations.load() - before;
     std::cout << "cached integer invocations: " << total << " allocations / 1000 calls\n";
-    return total == 0 ? 0 : 1;
+    auto inherited = std::make_shared<InheritedAllocationSubject>();
+    auto metadata = inherited->meta();
+    std::size_t visited = 0;
+    metadata->for_all_properties(inherited, [&](auto) { ++visited; });
+    metadata->for_all_methods(inherited, [&](auto) { ++visited; });
+    visited = 0;
+    const auto enumeration_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        metadata->for_all_properties(inherited, [&](auto) { ++visited; });
+        metadata->for_all_methods(inherited, [&](auto) { ++visited; });
+    }
+    const auto enumeration_total = allocations.load() - enumeration_before;
+    std::cout << "inherited static metadata enumeration: " << enumeration_total << " allocations / 2000 enumerations\n";
+    return total == 0 && enumeration_total == 0 && visited == 4000 ? 0 : 1;
 }

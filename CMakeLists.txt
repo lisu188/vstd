@@ -152,6 +152,7 @@ set_tests_properties(vfuture_regressions vthreadpool_regressions PROPERTIES TIME
 
 option(VSTD_REQUIRE_INTEGRATION_TESTS "Require SDL2 and Boost.Python regression dependencies" OFF)
 option(VSTD_REQUIRE_SDL_TESTS "Require headless SDL2 runtime regression dependencies" OFF)
+option(VSTD_REQUIRE_SDL3_TESTS "Require headless SDL3 runtime regression dependencies" OFF)
 if(VSTD_REQUIRE_INTEGRATION_TESTS)
     set(VSTD_INTEGRATION_FIND_MODE REQUIRED)
 else()
@@ -195,6 +196,29 @@ if(SDL2_FOUND)
     endif()
 else()
     message(STATUS "SDL2 not found: headless event-loop regression tests are unavailable")
+endif()
+
+if(VSTD_REQUIRE_SDL3_TESTS)
+    find_package(SDL3 3.2 CONFIG REQUIRED)
+    add_executable(vruntime_sdl3_regressions tests/vruntime_regressions.cpp)
+    target_compile_definitions(vruntime_sdl3_regressions PRIVATE SDL_MAIN_HANDLED VSTD_USE_SDL3=1)
+    target_link_libraries(vruntime_sdl3_regressions PRIVATE vstd::headers SDL3::SDL3)
+    add_test(NAME vruntime_sdl3_regressions COMMAND vruntime_sdl3_regressions)
+
+    add_executable(vtask_sdl3_eventloop_tests tests/vtask_tests.cpp)
+    target_compile_definitions(vtask_sdl3_eventloop_tests PRIVATE VSTD_TEST_EVENT_LOOP=1 VSTD_USE_SDL3=1)
+    target_link_libraries(vtask_sdl3_eventloop_tests PRIVATE vstd::headers SDL3::SDL3)
+    add_test(NAME vtask_sdl3_eventloop_tests COMMAND vtask_sdl3_eventloop_tests)
+
+    foreach(target vruntime_sdl3_regressions vtask_sdl3_eventloop_tests)
+        set_tests_properties(${target} PROPERTIES TIMEOUT 20
+            ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_AUDIO_DRIVER=dummy")
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
 endif()
 
 find_package(Python3 ${VSTD_INTEGRATION_FIND_MODE} COMPONENTS Development)

@@ -198,6 +198,95 @@ struct NonDefault
     int value;
     explicit NonDefault(int value) : value(value) {}
 };
+struct CountedValue
+{
+    inline static int copies = 0;
+    std::string text = std::string(256, 'v');
+    CountedValue() = default;
+    CountedValue(const CountedValue& other) : text(other.text)
+    {
+        ++copies;
+    }
+    CountedValue(CountedValue&&) noexcept = default;
+    CountedValue& operator=(const CountedValue& other)
+    {
+        text = other.text;
+        ++copies;
+        return *this;
+    }
+    CountedValue& operator=(CountedValue&&) noexcept = default;
+};
+struct OwnershipSubject
+{
+    V_META(OwnershipSubject, vstd::meta::empty, V_PROPERTY(OwnershipSubject, CountedValue, value, getValue, setValue),
+           V_METHOD(OwnershipSubject, createValue, CountedValue))
+  public:
+    CountedValue value;
+    const CountedValue& getValue() const
+    {
+        return value;
+    }
+    void setValue(CountedValue input)
+    {
+        value = std::move(input);
+    }
+    CountedValue createValue()
+    {
+        return CountedValue();
+    }
+};
+struct RegistrationArgument
+{
+    inline static int copies = 0;
+    std::shared_ptr<vstd::property> value;
+    explicit RegistrationArgument(std::shared_ptr<vstd::property> value) : value(std::move(value)) {}
+    RegistrationArgument(const RegistrationArgument& other) : value(other.value)
+    {
+        ++copies;
+    }
+    RegistrationArgument(RegistrationArgument&&) noexcept = default;
+    operator std::shared_ptr<vstd::property>() const&
+    {
+        return value;
+    }
+    operator std::shared_ptr<vstd::property>() &&
+    {
+        return std::move(value);
+    }
+};
+struct LegacyProperty : vstd::property
+{
+    int value = 0;
+    std::string name() const override
+    {
+        return "legacy";
+    }
+    std::any get(const std::any&) const override
+    {
+        return value;
+    }
+    void set(const std::any&, const std::any& input) override
+    {
+        value = std::any_cast<int>(input);
+    }
+    std::type_index object_type() const override
+    {
+        return typeid(Subject);
+    }
+    std::type_index value_type() const override
+    {
+        return typeid(int);
+    }
+};
+
+struct LvalueRegistrationArgument
+{
+    std::shared_ptr<vstd::property> value;
+    operator std::shared_ptr<vstd::property>() &
+    {
+        return value;
+    }
+};
 
 template <typename T>
 concept CanDeclareProperty = requires {
@@ -225,6 +314,12 @@ concept CanCastTemporary = requires { vstd::any_cast<R>(std::any(1)); };
 static_assert(!CanInvokeResult<const std::string&>);
 static_assert(!CanCastTemporary<const int&>);
 static_assert(!CanCastTemporary<int&>);
+static_assert(!CanCastTemporary<int&&>);
+static_assert(CanCastTemporary<CountedValue>);
+static_assert(std::copy_constructible<vstd::meta>);
+static_assert(std::is_copy_assignable_v<vstd::meta>);
+static_assert(std::is_nothrow_move_constructible_v<vstd::meta>);
+static_assert(std::is_nothrow_move_assignable_v<vstd::meta>);
 static_assert(
     !vstd::detail::MetaCallable<decltype([](Subject*, std::unique_ptr<int>) {}), Subject, void, std::unique_ptr<int>>);
 
@@ -293,6 +388,336 @@ void references()
     throws<std::bad_any_cast>([&] { vstd::any_cast<const long&>(owned); });
 }
 
+void ownership()
+{
+    vstd::register_any_type<CountedValue, CountedValue>();
+    std::any owned = CountedValue();
+    CountedValue::copies = 0;
+    auto borrowed_copy = vstd::any_cast<CountedValue>(owned);
+    CHECK(CountedValue::copies == 1);
+    CHECK(borrowed_copy.text.size() == 256);
+    CHECK(std::any_cast<const CountedValue&>(owned).text.size() == 256);
+    CountedValue::copies = 0;
+    auto consumed = vstd::any_cast<CountedValue>(std::move(owned));
+    CHECK(CountedValue::copies == 0);
+    CHECK(consumed.text.size() == 256);
+
+    std::any erased = CountedValue();
+    CountedValue::copies = 0;
+    auto moved_erased = vstd::any_cast<std::any>(std::move(erased));
+    CHECK(CountedValue::copies == 0);
+    CHECK(moved_erased.type() == typeid(CountedValue));
+    CHECK(std::any_cast<const CountedValue&>(moved_erased).text.size() == 256);
+    const std::any constant = CountedValue();
+    CountedValue::copies = 0;
+    CHECK(vstd::any_cast<CountedValue>(std::move(constant)).text.size() == 256);
+    CHECK(CountedValue::copies == 1);
+    throws<std::bad_any_cast>([] { vstd::any_cast<CountedValue>(std::any()); });
+    vstd::register_any_type<std::string, const char*>();
+    CHECK(vstd::any_cast<std::string>(std::any("converted")) == "converted");
+
+    auto object = std::make_shared<OwnershipSubject>();
+    auto meta = object->meta();
+    CountedValue::copies = 0;
+    CHECK(meta->invoke_method<CountedValue>("createValue", object).text.size() == 256);
+    CHECK(CountedValue::copies == 0);
+    CountedValue::copies = 0;
+    auto property_value = meta->get_property<OwnershipSubject, CountedValue>("value", object);
+    CHECK(CountedValue::copies == 1);
+    object->value.text.clear();
+    CHECK(property_value.text.size() == 256);
+    CountedValue::copies = 0;
+    meta->set_property("value", object, CountedValue());
+    CHECK(CountedValue::copies == 0);
+    CHECK(object->value.text.size() == 256);
+    CountedValue input;
+    CountedValue::copies = 0;
+    meta->set_property("value", object, input);
+    CHECK(CountedValue::copies == 1);
+    CHECK(input.text.size() == 256);
+    const CountedValue constant_input;
+    CountedValue::copies = 0;
+    meta->set_property("value", object, std::move(constant_input));
+    CHECK(CountedValue::copies == 1);
+    std::any erased_input = CountedValue();
+    CountedValue::copies = 0;
+    meta->set_property("value", object, std::move(erased_input));
+    CHECK(CountedValue::copies == 0);
+
+    CountedValue::copies = 0;
+    meta->set_dynamic_property("owned", object, CountedValue());
+    CHECK(CountedValue::copies == 0);
+    meta->set_dynamic_property("owned", object, CountedValue());
+    CHECK(CountedValue::copies == 0);
+    CountedValue::copies = 0;
+    meta->set_dynamic_property("copied", object, input);
+    CHECK(CountedValue::copies == 1);
+    CountedValue::copies = 0;
+    meta->set_dynamic_property("copied", object, input);
+    CHECK(CountedValue::copies == 1);
+    CHECK(input.text.size() == 256);
+    CountedValue::copies = 0;
+    meta->set_dynamic_property("constant", object, std::move(constant_input));
+    CHECK(CountedValue::copies == 1);
+    CountedValue::copies = 0;
+    meta->set_dynamic_property("erased", object, std::any(CountedValue()));
+    meta->set_dynamic_property("erased", object, std::any(CountedValue()));
+    CHECK(CountedValue::copies == 0);
+    CHECK(meta->get_property_type(object, "erased") == typeid(std::any));
+    CHECK(meta->get_property<OwnershipSubject, std::any>("erased", object).type() == typeid(CountedValue));
+
+    auto legacy = std::make_shared<LegacyProperty>();
+    auto legacy_meta = std::make_shared<vstd::meta>("legacy", nullptr, legacy);
+    legacy_meta->set_property("legacy", std::make_shared<Subject>(), 12);
+    CHECK(legacy->value == 12);
+}
+
+auto integer_property(std::string name, int value)
+{
+    return std::make_shared<vstd::detail::property_impl<Subject, int>>(
+        std::move(name), [value](Subject*) { return value; }, [](Subject*, int) {});
+}
+
+auto integer_method(std::string name, int value)
+{
+    return std::make_shared<vstd::detail::method_impl<Subject, int>>(
+        std::move(name), [value](Subject*) { return value; }, true);
+}
+
+template <std::size_t... I> void registration(std::index_sequence<I...>)
+{
+    RegistrationArgument::copies = 0;
+    auto metadata = std::make_shared<vstd::meta>(
+        "registration", nullptr,
+        RegistrationArgument(integer_property("property" + std::to_string(I), static_cast<int>(I)))...);
+    CHECK(RegistrationArgument::copies == 0);
+    CHECK(metadata->properties(std::make_shared<Subject>())->size() == sizeof...(I));
+    auto duplicate = integer_property("duplicate", 0);
+    throws<std::invalid_argument>([&] { vstd::meta("duplicate", nullptr, duplicate, duplicate); });
+    throws<std::invalid_argument>([] { vstd::meta("null", nullptr, std::shared_ptr<vstd::property>()); });
+    vstd::meta empty("empty", nullptr, vstd::meta::empty());
+    CHECK(empty.properties(std::make_shared<Subject>())->empty());
+    vstd::meta legacy("legacy_registration", nullptr, LvalueRegistrationArgument{integer_property("legacy", 1)});
+    CHECK(legacy.has_property("legacy", std::make_shared<Subject>()));
+}
+
+void enumeration()
+{
+    auto object = std::make_shared<Subject>();
+    auto base =
+        std::make_shared<vstd::meta>("base", nullptr, integer_property("shared", 1), integer_property("base", 1),
+                                     integer_method("shared", 1), integer_method("base", 1));
+    auto metadata =
+        std::make_shared<vstd::meta>("derived", base, integer_property("shared", 2), integer_property("derived", 2),
+                                     integer_method("shared", 2), integer_method("derived", 2));
+    CHECK(metadata->get_property<Subject, int>("shared", object) == 2);
+    CHECK(metadata->invoke_method<int>("shared", object) == 2);
+    CHECK(metadata->properties(object)->size() == 3);
+    CHECK(metadata->methods(object)->size() == 3);
+    CHECK(metadata->inherits("base"));
+    CHECK(metadata->super() == base);
+
+    auto expected_properties = metadata->properties(object);
+    std::set<std::shared_ptr<vstd::property>> properties;
+    metadata->for_all_properties(object,
+                                 [&](auto property)
+                                 {
+                                     properties.insert(property);
+                                     metadata->set_dynamic_property("shared", object, 3);
+                                     metadata->set_dynamic_property("added", object, 4);
+                                 });
+    CHECK(properties == *expected_properties);
+    CHECK(metadata->get_property<Subject, int>("shared", object) == 3);
+    CHECK(metadata->properties(object)->size() == 4);
+    properties.clear();
+    metadata->for_all_properties(object, [&](auto property) { properties.insert(property); });
+    CHECK(properties == *metadata->properties(object));
+
+    metadata->set_method<Subject, int>("shared", object, [](Subject*) { return 3; });
+    auto expected_methods = metadata->methods(object);
+    std::set<std::shared_ptr<vstd::method>> methods;
+    metadata->for_all_methods(object,
+                              [&](auto method)
+                              {
+                                  methods.insert(method);
+                                  metadata->set_method<Subject, int>("shared", object, [](Subject*) { return 4; });
+                                  metadata->set_method<Subject, int>("added", object, [](Subject*) { return 5; });
+                              });
+    CHECK(methods == *expected_methods);
+    CHECK(metadata->invoke_method<int>("shared", object) == 4);
+    CHECK(metadata->methods(object)->size() == 4);
+    int visited = 0;
+    metadata->for_properties(object, [&](auto) { return ++visited == 1; });
+    CHECK(visited == 1);
+    visited = 0;
+    metadata->for_methods(object, [&](auto) { return ++visited == 1; });
+    CHECK(visited == 1);
+
+    for (bool dynamic : {false, true})
+    {
+        auto current = std::make_shared<Subject>();
+        auto owner = std::make_shared<vstd::meta>("temporary", nullptr, integer_property("first", 1),
+                                                  integer_property("second", 2));
+        if (dynamic)
+        {
+            owner->set_dynamic_property("third", current, 3);
+        }
+        std::weak_ptr<vstd::meta> lifetime = owner;
+        visited = 0;
+        owner->for_all_properties(current,
+                                  [&](auto property)
+                                  {
+                                      owner.reset();
+                                      CHECK(lifetime.expired());
+                                      CHECK(!property->name().empty());
+                                      ++visited;
+                                  });
+        CHECK(visited == (dynamic ? 3 : 2));
+
+        owner =
+            std::make_shared<vstd::meta>("temporary", nullptr, integer_method("first", 1), integer_method("second", 2));
+        if (dynamic)
+        {
+            owner->set_method<Subject, int>("third", current, [](Subject*) { return 3; });
+        }
+        lifetime = owner;
+        visited = 0;
+        owner->for_all_methods(current,
+                               [&](auto method)
+                               {
+                                   owner.reset();
+                                   CHECK(lifetime.expired());
+                                   CHECK(!method->name().empty());
+                                   ++visited;
+                               });
+        CHECK(visited == (dynamic ? 3 : 2));
+    }
+}
+
+void metadata_reassignment()
+{
+    auto object = std::make_shared<Subject>();
+    const auto property_value = [&](const vstd::meta& metadata, const std::string& name)
+    {
+        int value = -1;
+        metadata.for_all_properties(object,
+                                    [&](auto property)
+                                    {
+                                        if (property->name() == name)
+                                        {
+                                            value = std::any_cast<int>(property->get(object));
+                                        }
+                                    });
+        return value;
+    };
+    const auto method_value = [&](const vstd::meta& metadata, const std::string& name)
+    {
+        int value = -1;
+        metadata.for_all_methods(object,
+                                 [&](auto method)
+                                 {
+                                     if (method->name() == name)
+                                     {
+                                         value = std::any_cast<int>(method->invoke({object}));
+                                     }
+                                 });
+        return value;
+    };
+    auto base =
+        std::make_shared<vstd::meta>("base", nullptr, integer_property("value", 1), integer_property("shared", 1),
+                                     integer_method("value", 1), integer_method("shared", 1));
+    auto middle = std::make_shared<vstd::meta>("middle", base);
+    auto derived =
+        std::make_shared<vstd::meta>("derived", middle, integer_property("shared", 9), integer_method("shared", 9));
+    vstd::meta copied(*derived);
+    CHECK(property_value(*derived, "value") == 1);
+    CHECK(method_value(copied, "value") == 1);
+    *base = vstd::meta("replacement", nullptr, integer_property("value", 2), integer_method("value", 2));
+    CHECK(derived->inherits("replacement"));
+    CHECK(derived->get_property<Subject, int>("value", object) == 2);
+    CHECK(derived->invoke_method<int>("value", object) == 2);
+    CHECK(property_value(*derived, "value") == 2);
+    CHECK(method_value(copied, "value") == 2);
+    vstd::meta replacement("copied", nullptr, integer_property("value", 3), integer_method("value", 3));
+    *base = replacement;
+    CHECK(property_value(copied, "value") == 3);
+    CHECK(method_value(*derived, "value") == 3);
+
+    auto ancestor = std::make_shared<vstd::meta>("ancestor", nullptr, integer_property("ancestor", 5),
+                                                 integer_property("shared", 5), integer_method("ancestor", 5),
+                                                 integer_method("shared", 5));
+    *base = vstd::meta("reparented", ancestor, integer_property("value", 4), integer_method("value", 4));
+    CHECK(derived->inherits("ancestor"));
+    CHECK(!derived->inherits("copied"));
+    CHECK(property_value(*derived, "ancestor") == 5);
+    CHECK(method_value(*derived, "ancestor") == 5);
+    CHECK(property_value(*derived, "shared") == 9);
+    CHECK(method_value(*derived, "shared") == 9);
+    CHECK(property_value(copied, "value") == 4);
+
+    *base = vstd::meta("concurrent", ancestor, integer_property("value", 6), integer_method("value", 6));
+    std::atomic<int> failures = 0;
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 8; ++i)
+    {
+        readers.emplace_back(
+            [&]
+            {
+                for (int visit = 0; visit < 32; ++visit)
+                {
+                    if (property_value(*derived, "value") != 6 || method_value(copied, "value") != 6)
+                    {
+                        ++failures;
+                    }
+                }
+            });
+    }
+    for (auto& reader : readers)
+    {
+        reader.join();
+    }
+    CHECK(failures == 0);
+
+    auto expected_properties = derived->properties(object);
+    std::set<std::shared_ptr<vstd::property>> properties;
+    derived->for_all_properties(object,
+                                [&](auto property)
+                                {
+                                    properties.insert(property);
+                                    if (properties.size() == 1)
+                                    {
+                                        *base = vstd::meta("callback", ancestor, integer_property("value", 7),
+                                                           integer_method("value", 7));
+                                        CHECK(property_value(*derived, "value") == 7);
+                                    }
+                                });
+    CHECK(properties == *expected_properties);
+    auto expected_methods = derived->methods(object);
+    std::set<std::shared_ptr<vstd::method>> methods;
+    derived->for_all_methods(object,
+                             [&](auto method)
+                             {
+                                 methods.insert(method);
+                                 if (methods.size() == 1)
+                                 {
+                                     *base = vstd::meta("callback", ancestor, integer_property("value", 8),
+                                                        integer_method("value", 8));
+                                     CHECK(method_value(*derived, "value") == 8);
+                                 }
+                             });
+    CHECK(methods == *expected_methods);
+
+    vstd::meta moved(std::move(copied));
+    CHECK(property_value(moved, "value") == 8);
+    CHECK(copied.properties(object));
+    CHECK(copied.methods(object));
+    copied = moved;
+    CHECK(method_value(copied, "value") == 8);
+    replacement = std::move(copied);
+    CHECK(property_value(replacement, "value") == 8);
+    CHECK(copied.properties(object));
+}
+
 void dynamic_state()
 {
     auto original = std::make_shared<Subject>();
@@ -320,8 +745,10 @@ void dynamic_state()
     Throwing input;
     Throwing::fail = true;
     throws<std::runtime_error>([&] { meta->set_dynamic_property("failed", original, input); });
+    throws<std::runtime_error>([&] { meta->set_dynamic_property("failed_move", original, std::move(input)); });
     Throwing::fail = false;
     CHECK(!meta->has_property("failed", original));
+    CHECK(!meta->has_property("failed_move", original));
     meta->set_dynamic_property("failed", original, input);
     CHECK(meta->get_property<Subject, Throwing>("failed", original).value == 7);
 }
@@ -333,6 +760,10 @@ void objects()
     CHECK(vstd::any_cast<std::shared_ptr<Derived>>(std::any(object)));
     auto derived = std::dynamic_pointer_cast<Derived>(object);
     CHECK(vstd::any_cast<std::shared_ptr<Base>>(std::any(derived)) == object);
+    using DerivedSet = std::set<std::shared_ptr<Derived>>;
+    using BaseSet = std::set<std::shared_ptr<Base>>;
+    vstd::register_any_type<BaseSet, DerivedSet>();
+    CHECK(vstd::any_cast<BaseSet>(std::any(DerivedSet{derived})) == BaseSet{object});
     std::shared_ptr<Subject> null;
     auto meta = Subject::static_meta();
     throws<std::invalid_argument>([&] { meta->invoke_method<void>("mark", null); });
@@ -395,6 +826,10 @@ int main()
         concurrent(std::make_index_sequence<8>());
         values();
         references();
+        ownership();
+        registration(std::make_index_sequence<32>());
+        enumeration();
+        metadata_reassignment();
         dynamic_state();
         objects();
         std::cout

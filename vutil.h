@@ -48,12 +48,12 @@ template <typename Container> auto any(Container& container)
     return container.begin();
 }
 
-template <typename Container, typename Value> bool ctn(Container& container, Value value)
+template <typename Container, typename Value> bool ctn(Container& container, const Value& value)
 {
     return container.find(value) != container.end();
 }
 
-template <typename Container = std::string, typename Value> bool ctn(std::string& container, Value value)
+template <typename Container = std::string, typename Value> bool ctn(std::string& container, const Value& value)
 {
     return container.find(value) != std::string::npos;
 }
@@ -198,7 +198,14 @@ template <typename T> class list : public std::list<T>
   public:
     template <typename U> void insert(U u)
     {
-        this->push_back(u);
+        if constexpr (!std::is_reference_v<U> && requires { this->push_back(std::move_if_noexcept(u)); })
+        {
+            this->push_back(std::move_if_noexcept(u));
+        }
+        else
+        {
+            this->push_back(u);
+        }
     }
 };
 
@@ -455,14 +462,14 @@ template <typename T, typename U, typename V = typename T::key_type> auto set_di
     std::set<V> to_add;
     std::set<V> to_remove;
 
-    for (auto elem : last)
+    for (const auto& elem : last)
     {
         if (!vstd::ctn(first, elem))
         {
             to_add.insert(elem);
         }
     }
-    for (auto elem : first)
+    for (const auto& elem : first)
     {
         if (!vstd::ctn(last, elem))
         {
@@ -470,7 +477,7 @@ template <typename T, typename U, typename V = typename T::key_type> auto set_di
         }
     }
 
-    return std::make_pair(to_add, to_remove);
+    return std::make_pair(std::move(to_add), std::move(to_remove));
 }
 
 template <typename T = void> auto square_ctn(auto w, auto h, auto x, auto y)

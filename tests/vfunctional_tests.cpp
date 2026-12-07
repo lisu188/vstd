@@ -10,6 +10,23 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
+
+struct GroupingKey
+{
+    static inline std::size_t hashes = 0;
+    int value;
+    bool operator==(const GroupingKey&) const = default;
+};
+
+template <> struct std::hash<GroupingKey>
+{
+    std::size_t operator()(const GroupingKey& key) const noexcept
+    {
+        ++GroupingKey::hashes;
+        return std::hash<int>{}(key.value);
+    }
+};
 
 namespace
 {
@@ -310,6 +327,35 @@ void checkFunctionTraitCompatibility()
     require(nullary() == 7, "nullary function wrapping retains the void first-argument sentinel");
     require(unary(4) == 5, "unary function wrapping retains its first-argument type");
 }
+
+void checkGroupingWorkAndCopies()
+{
+    constexpr std::size_t count = 64;
+    std::vector<int> repeated(count, 7);
+    GroupingKey::hashes = 0;
+    auto grouped = vstd::functional::map_reduce<GroupingKey>(repeated, [](int) { return GroupingKey{1}; });
+    const auto hashes = GroupingKey::hashes;
+    require(grouped.size() == 1 && grouped.at(GroupingKey{1}) == std::set<int>{7},
+            "grouping preserves duplicate elimination within each bucket");
+    require(hashes <= count + 2, "grouping must avoid repeated lookups for each existing bucket");
+    std::cout << "grouping: keyHashes=" << hashes << " values=" << count << " budget=" << count + 2 << '\n';
+
+    struct MutatingGrouper
+    {
+        int calls = 0;
+        int operator()(int& value)
+        {
+            ++calls;
+            return ++value % 2;
+        }
+    } predicate;
+    std::vector<int> values{1, 2, 2};
+    auto changed = vstd::functional::map_reduce<int>(values, predicate);
+    require(values == std::vector<int>({1, 2, 2}) && predicate.calls == 0,
+            "grouping retains private element and callable copies");
+    require(changed.at(0) == std::set<int>{2} && changed.at(1) == std::set<int>{3},
+            "grouping inserts the locally transformed values");
+}
 } // namespace
 
 int main()
@@ -321,6 +367,7 @@ int main()
         checkMemberPointers();
         checkReferenceResultLifetime();
         checkFunctionTraitCompatibility();
+        checkGroupingWorkAndCopies();
         std::cout << "Functional invocation and tuple compatibility checks passed\n";
     }
     catch (const std::exception& error)
