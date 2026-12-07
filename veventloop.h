@@ -20,10 +20,16 @@
 
 #include "vmove_only_function.h"
 
-#if __has_include(<SDL2/SDL.h>)
+#if !defined(SDL_MAJOR_VERSION)
+#if defined(VSTD_USE_SDL3)
+#include <SDL3/SDL.h>
+#elif __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
 #elif __has_include(<SDL.h>)
 #include <SDL.h>
+#elif __has_include(<SDL3/SDL.h>)
+#include <SDL3/SDL.h>
+#endif
 #endif
 
 #ifdef SDL_h_
@@ -50,6 +56,14 @@ namespace vstd
 template <typename T = void> class event_loop : public std::enable_shared_from_this<event_loop<T>>
 {
     using clock = std::chrono::steady_clock;
+
+#if SDL_MAJOR_VERSION >= 3
+    static constexpr Uint32 invalidUserEvent = 0;
+    static constexpr Uint32 quitEvent = SDL_EVENT_QUIT;
+#else
+    static constexpr Uint32 invalidUserEvent = static_cast<Uint32>(-1);
+    static constexpr Uint32 quitEvent = SDL_QUIT;
+#endif
 
     struct delayed_task
     {
@@ -468,9 +482,17 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
         mainThreadId = std::this_thread::get_id();
         lastFrameTime = clock::now();
         ownsEventsSubsystem = SDL_WasInit(SDL_INIT_EVENTS) == 0;
-        if (ownsEventsSubsystem && SDL_InitSubSystem(SDL_INIT_EVENTS) != 0)
+        if (ownsEventsSubsystem)
         {
-            throw std::runtime_error(SDL_GetError());
+#if SDL_MAJOR_VERSION >= 3
+            const bool initialized = SDL_InitSubSystem(SDL_INIT_EVENTS);
+#else
+            const bool initialized = SDL_InitSubSystem(SDL_INIT_EVENTS) == 0;
+#endif
+            if (!initialized)
+            {
+                throw std::runtime_error(SDL_GetError());
+            }
         }
         // SDL's Windows tick initialization publishes its started flag before the frequency.
         // Finish it on the loop owner before worker posts and event polling can race that first call.
@@ -503,14 +525,14 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
   private:
     void wake()
     {
-        if (callFunctionEvent == static_cast<Uint32>(-1) || wakePending.exchange(true, std::memory_order_relaxed))
+        if (callFunctionEvent == invalidUserEvent || wakePending.exchange(true, std::memory_order_relaxed))
         {
             return;
         }
         SDL_Event event;
         SDL_zero(event);
         event.type = callFunctionEvent;
-        if (SDL_PushEvent(&event) <= 0)
+        if (SDL_PushEvent(&event) != 1)
         {
             wakePending.store(false, std::memory_order_relaxed);
         }
@@ -555,7 +577,7 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
         while (SDL_PollEvent(&event))
         {
             ++processed;
-            if (event.type == SDL_QUIT)
+            if (event.type == quitEvent)
             {
                 quit.store(true, std::memory_order_relaxed);
                 continue;
@@ -723,7 +745,7 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
     }
 
     clock::time_point lastFrameTime;
-    Uint32 callFunctionEvent = static_cast<Uint32>(-1);
+    Uint32 callFunctionEvent = invalidUserEvent;
     std::thread::id mainThreadId;
     bool ownsEventsSubsystem = false;
     std::atomic_bool wakePending{false};
