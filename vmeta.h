@@ -40,15 +40,7 @@ namespace vstd
 inline constexpr int meta_api_version = 2;
 namespace detail
 {
-template <typename T> struct meta_value_type
-{
-    using type = std::remove_cvref_t<T>;
-};
-template <typename T> struct meta_value_type<std::reference_wrapper<T>>
-{
-    using type = std::remove_cv_t<T>;
-};
-template <typename T> using meta_value_t = typename meta_value_type<std::remove_cvref_t<T>>::type;
+template <typename T> using meta_value_t = std::remove_cvref_t<std::unwrap_reference_t<std::remove_cvref_t<T>>>;
 } // namespace detail
 struct method_signature
 {
@@ -63,10 +55,7 @@ struct method_signature
     {
         return method_signature(method_name, {std::type_index(typeid(detail::meta_value_t<ArgumentTypes>))...});
     }
-    bool operator==(const method_signature& other) const
-    {
-        return name == other.name && argument_types == other.argument_types;
-    }
+    bool operator==(const method_signature&) const = default;
 };
 struct method_signature_hash
 {
@@ -288,35 +277,16 @@ template <typename ObjectType, typename ReturnType = void, typename... ArgumentT
   public:
     template <typename Method>
         requires MetaMemberMethod<Method, ObjectType, ReturnType, ArgumentTypes...>
-    method_impl(std::string name, Method method) : _name(std::move(name))
+    method_impl(std::string name, Method method) : method_impl(std::move(name), method, true)
     {
-        _func = [method](ObjectType* object, ArgumentTypes... args) mutable -> result_type
-        {
-            if constexpr (std::same_as<ReturnType, void>)
-            {
-                std::invoke(method, object, std::forward<ArgumentTypes>(args)...);
-            }
-            else
-            {
-                return std::invoke(method, object, std::forward<ArgumentTypes>(args)...);
-            }
-        };
     }
+
     template <typename Function>
         requires MetaCallable<Function, ObjectType, ReturnType, ArgumentTypes...>
     method_impl(std::string name, Function function, bool) : _name(std::move(name))
     {
         _func = [function = std::move(function)](ObjectType* object, ArgumentTypes... args) mutable -> result_type
-        {
-            if constexpr (std::same_as<ReturnType, void>)
-            {
-                std::invoke(function, object, std::forward<ArgumentTypes>(args)...);
-            }
-            else
-            {
-                return std::invoke(function, object, std::forward<ArgumentTypes>(args)...);
-            }
-        };
+        { return std::invoke(function, object, std::forward<ArgumentTypes>(args)...); };
     }
     std::shared_ptr<method> clone() const override
     {
@@ -533,27 +503,21 @@ class meta
             _add_one(props, methods, descriptor);
         }
     }
-    std::shared_ptr<property> _find_static_property(const std::string& name) const
+    template <typename Map>
+    typename Map::mapped_type _find_static(std::shared_ptr<const Map> meta::* member,
+                                           const typename Map::key_type& key) const
     {
-        if (_props)
+        for (auto current = this; current; current = current->_super.get())
         {
-            if (auto prop = _props->find(name); prop != _props->end())
+            if (const auto& map = current->*member)
             {
-                return prop->second;
+                if (auto it = map->find(key); it != map->end())
+                {
+                    return it->second;
+                }
             }
         }
-        return _super ? _super->_find_static_property(name) : nullptr;
-    }
-    std::shared_ptr<method> _find_static_method(const method_signature& signature) const
-    {
-        if (_methods)
-        {
-            if (auto method = _methods->find(signature); method != _methods->end())
-            {
-                return method->second;
-            }
-        }
-        return _super ? _super->_find_static_method(signature) : nullptr;
+        return nullptr;
     }
     static_maps _static_maps() const
     {
@@ -631,23 +595,15 @@ class meta
         (result.emplace_back(args), ...);
         return result;
     }
-    detail::meta_snapshot<property_map> _collect_properties(const property_map& dynamic_props) const
+    template <typename Map>
+    static detail::meta_snapshot<Map> _collect(const std::type_identity_t<Map>& dynamic,
+                                               std::shared_ptr<const Map> cached)
     {
-        auto properties = _static_maps().properties;
-        if (dynamic_props.empty())
+        if (dynamic.empty())
         {
-            return detail::meta_snapshot<property_map>(std::move(properties));
+            return detail::meta_snapshot<Map>(std::move(cached));
         }
-        return detail::meta_snapshot<property_map>(dynamic_props, *properties);
-    }
-    detail::meta_snapshot<method_map> _collect_methods(const method_map& dynamic_methods) const
-    {
-        auto methods = _static_maps().methods;
-        if (dynamic_methods.empty())
-        {
-            return detail::meta_snapshot<method_map>(std::move(methods));
-        }
-        return detail::meta_snapshot<method_map>(dynamic_methods, *methods);
+        return detail::meta_snapshot<Map>(dynamic, *cached);
     }
     template <typename ObjectType, typename PropertyType, typename ValueType>
     void _set_dynamic_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, ValueType&& p) const
@@ -701,7 +657,7 @@ class meta
         {
             return prop->second;
         }
-        return _find_static_property(name);
+        return _find_static(&meta::_props, name);
     }
     template <typename ObjectType>
     std::shared_ptr<method> find_method(const method_signature& signature, const std::shared_ptr<ObjectType>& ob) const
@@ -711,7 +667,7 @@ class meta
         {
             return meth->second;
         }
-        return _find_static_method(signature);
+        return _find_static(&meta::_methods, signature);
     }
     template <typename ObjectType, typename... ArgumentTypes>
     std::shared_ptr<method> find_method(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
@@ -743,29 +699,21 @@ class meta
         _get_property_object(t, prop)->set(t, std::move(p));
     }
     template <typename ReturnType, typename ObjectType, typename... ArgumentTypes>
-        requires std::same_as<ReturnType, void>
-    void invoke_method(const std::string& name, const std::shared_ptr<ObjectType>& t, ArgumentTypes... args) const
-    {
-        _get_method_object<ObjectType, ReturnType, ArgumentTypes...>(t, name)->invoke(_invoke_args(t, args...));
-    }
-    template <typename ReturnType, typename ObjectType, typename... ArgumentTypes>
-        requires(!std::same_as<ReturnType, void> && !std::is_reference_v<ReturnType>)
+        requires(!std::is_reference_v<ReturnType>)
     ReturnType invoke_method(const std::string& name, const std::shared_ptr<ObjectType>& t, ArgumentTypes... args) const
     {
-        return vstd::any_cast<ReturnType>(
-            _get_method_object<ObjectType, ReturnType, ArgumentTypes...>(t, name)->invoke(_invoke_args(t, args...)));
+        auto result =
+            _get_method_object<ObjectType, ReturnType, ArgumentTypes...>(t, name)->invoke(_invoke_args(t, args...));
+        if constexpr (!std::same_as<ReturnType, void>)
+        {
+            return vstd::any_cast<ReturnType>(std::move(result));
+        }
     }
     template <typename ObjectType, typename PropertyType>
-        requires(!std::same_as<PropertyType, std::any> && !std::is_reference_v<PropertyType>)
+        requires(!std::is_reference_v<PropertyType>)
     PropertyType get_property(const std::string& prop, const std::shared_ptr<ObjectType>& t) const
     {
         return vstd::any_cast<PropertyType>(_get_property_object(t, prop)->get(t));
-    }
-    template <typename ObjectType, typename PropertyType>
-        requires std::same_as<PropertyType, std::any>
-    PropertyType get_property(const std::string& prop, const std::shared_ptr<ObjectType>& t) const
-    {
-        return _get_property_object(t, prop)->get(t);
     }
     template <typename ObjectType, typename ReturnType, typename... ArgumentTypes, typename Function>
         requires detail::MetaCallable<Function, ObjectType, ReturnType, ArgumentTypes...>
@@ -782,20 +730,15 @@ class meta
     template <typename ObjectType>
     std::shared_ptr<std::set<std::shared_ptr<vstd::property>>> properties(const std::shared_ptr<ObjectType>& ob) const
     {
-        validate_object(ob);
         auto props = std::make_shared<std::set<std::shared_ptr<vstd::property>>>();
-        const auto collected = _collect_properties(ob->dynamic_props());
-        for (const auto& [name, property] : collected.values())
-        {
-            props->insert(property);
-        }
+        for_all_properties(ob, [&](const auto& item) { props->insert(item); });
         return props;
     }
     template <typename ObjectType, typename PropertyCallback>
     void for_properties(const std::shared_ptr<ObjectType>& ob, PropertyCallback propertyCallback) const
     {
         validate_object(ob);
-        const auto collected = _collect_properties(ob->dynamic_props());
+        const auto collected = _collect(ob->dynamic_props(), _static_maps().properties);
         for (const auto& [name, property] : collected.values())
         {
             if (propertyCallback(property))
@@ -822,20 +765,15 @@ class meta
     template <typename ObjectType>
     std::shared_ptr<std::set<std::shared_ptr<vstd::method>>> methods(const std::shared_ptr<ObjectType>& ob) const
     {
-        validate_object(ob);
         auto meths = std::make_shared<std::set<std::shared_ptr<vstd::method>>>();
-        const auto collected = _collect_methods(ob->dynamic_methods());
-        for (const auto& [signature, method] : collected.values())
-        {
-            meths->insert(method);
-        }
+        for_all_methods(ob, [&](const auto& item) { meths->insert(item); });
         return meths;
     }
     template <typename ObjectType, typename MethodCallback>
     void for_methods(const std::shared_ptr<ObjectType>& ob, MethodCallback methodCallback) const
     {
         validate_object(ob);
-        const auto collected = _collect_methods(ob->dynamic_methods());
+        const auto collected = _collect(ob->dynamic_methods(), _static_maps().methods);
         for (const auto& [signature, method] : collected.values())
         {
             if (methodCallback(method))

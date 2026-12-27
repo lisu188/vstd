@@ -69,8 +69,9 @@ template <typename T = void> class neuro
     std::vector<double> predict(std::span<const double> input) const
     {
         validate_input(input);
-        auto activations = forward(input);
-        return activations.back();
+        auto activations = make_activations();
+        forward(input, activations);
+        return std::move(activations.back());
     }
 
     std::vector<double> predict(const std::vector<double>& input) const
@@ -193,33 +194,24 @@ template <typename T = void> class neuro
         const auto& analytical = compute_gradients(input, expected);
         double max_relative_error = 0.0;
 
+        auto check = [&](std::span<double> values, std::span<const double> derivatives)
+        {
+            for (std::size_t i = 0; i < values.size(); ++i)
+            {
+                const double original = values[i];
+                values[i] = original + epsilon;
+                const double plus = sample_loss(input, expected);
+                values[i] = original - epsilon;
+                const double minus = sample_loss(input, expected);
+                values[i] = original;
+                const double numerical = (plus - minus) / (2.0 * epsilon);
+                max_relative_error = std::max(max_relative_error, relative_error(derivatives[i], numerical));
+            }
+        };
         for (std::size_t layer = 0; layer < weights_.size(); ++layer)
         {
-            for (std::size_t index = 0; index < weights_[layer].data.size(); ++index)
-            {
-                const double original = weights_[layer].data[index];
-                weights_[layer].data[index] = original + epsilon;
-                const double plus = sample_loss(input, expected);
-                weights_[layer].data[index] = original - epsilon;
-                const double minus = sample_loss(input, expected);
-                weights_[layer].data[index] = original;
-                const double numerical = (plus - minus) / (2.0 * epsilon);
-                max_relative_error =
-                    std::max(max_relative_error, relative_error(analytical.weights[layer].data[index], numerical));
-            }
-
-            for (std::size_t index = 0; index < biases_[layer].size(); ++index)
-            {
-                const double original = biases_[layer][index];
-                biases_[layer][index] = original + epsilon;
-                const double plus = sample_loss(input, expected);
-                biases_[layer][index] = original - epsilon;
-                const double minus = sample_loss(input, expected);
-                biases_[layer][index] = original;
-                const double numerical = (plus - minus) / (2.0 * epsilon);
-                max_relative_error =
-                    std::max(max_relative_error, relative_error(analytical.biases[layer][index], numerical));
-            }
+            check(weights_[layer].data, analytical.weights[layer].data);
+            check(biases_[layer], analytical.biases[layer]);
         }
 
         return max_relative_error;
@@ -362,11 +354,7 @@ template <typename T = void> class neuro
             velocity_biases_.emplace_back(fan_out, 0.0);
         }
 
-        activations_.resize(layers_.size());
-        for (std::size_t layer = 0; layer < layers_.size(); ++layer)
-        {
-            activations_[layer].resize(layers_[layer]);
-        }
+        activations_ = make_activations();
 
         deltas_.resize(weights_.size());
         gradient_buffer_.weights.reserve(weights_.size());
@@ -396,32 +384,20 @@ template <typename T = void> class neuro
         return sigmoid_beta_ * output * (1.0 - output);
     }
 
-    std::vector<std::vector<double>> forward(std::span<const double> input) const
+    std::vector<std::vector<double>> make_activations() const
     {
-        std::vector<std::vector<double>> activations;
-        activations.reserve(layers_.size());
-        activations.emplace_back(input.begin(), input.end());
-
-        for (std::size_t layer = 0; layer < weights_.size(); ++layer)
+        std::vector<std::vector<double>> buffers;
+        buffers.reserve(layers_.size());
+        for (auto size : layers_)
         {
-            std::vector<double> output(weights_[layer].rows, 0.0);
-            for (std::size_t row = 0; row < weights_[layer].rows; ++row)
-            {
-                double sum = biases_[layer][row];
-                for (std::size_t col = 0; col < weights_[layer].cols; ++col)
-                {
-                    sum += weights_[layer](row, col) * activations.back()[col];
-                }
-                output[row] = sigmoid(sum);
-            }
-            activations.push_back(std::move(output));
+            buffers.emplace_back(size);
         }
-        return activations;
+        return buffers;
     }
 
-    void forward_training(std::span<const double> input)
+    void forward(std::span<const double> input, std::span<std::vector<double>> activations) const
     {
-        std::copy(input.begin(), input.end(), activations_.front().begin());
+        std::ranges::copy(input, activations.front().begin());
         for (std::size_t layer = 0; layer < weights_.size(); ++layer)
         {
             for (std::size_t row = 0; row < weights_[layer].rows; ++row)
@@ -429,9 +405,9 @@ template <typename T = void> class neuro
                 double sum = biases_[layer][row];
                 for (std::size_t col = 0; col < weights_[layer].cols; ++col)
                 {
-                    sum += weights_[layer](row, col) * activations_[layer][col];
+                    sum += weights_[layer](row, col) * activations[layer][col];
                 }
-                activations_[layer + 1][row] = sigmoid(sum);
+                activations[layer + 1][row] = sigmoid(sum);
             }
         }
     }
@@ -439,7 +415,7 @@ template <typename T = void> class neuro
     const gradients& compute_gradients(std::span<const double> input, std::span<const double> expected)
     {
         validate_sample(input, expected);
-        forward_training(input);
+        forward(input, activations_);
 
         for (std::size_t index = 0; index < layers_.back(); ++index)
         {
@@ -477,22 +453,18 @@ template <typename T = void> class neuro
 
     void apply_gradients(const gradients& gradient)
     {
+        auto apply = [&](std::span<double> values, std::span<double> velocity, std::span<const double> derivatives)
+        {
+            for (std::size_t i = 0; i < values.size(); ++i)
+            {
+                velocity[i] = -learning_rate_ * derivatives[i] + momentum_ * velocity[i];
+                values[i] += velocity[i];
+            }
+        };
         for (std::size_t layer = 0; layer < weights_.size(); ++layer)
         {
-            for (std::size_t index = 0; index < weights_[layer].data.size(); ++index)
-            {
-                const double update = -learning_rate_ * gradient.weights[layer].data[index] +
-                                      momentum_ * velocity_weights_[layer].data[index];
-                weights_[layer].data[index] += update;
-                velocity_weights_[layer].data[index] = update;
-            }
-            for (std::size_t index = 0; index < biases_[layer].size(); ++index)
-            {
-                const double update =
-                    -learning_rate_ * gradient.biases[layer][index] + momentum_ * velocity_biases_[layer][index];
-                biases_[layer][index] += update;
-                velocity_biases_[layer][index] = update;
-            }
+            apply(weights_[layer].data, velocity_weights_[layer].data, gradient.weights[layer].data);
+            apply(biases_[layer], velocity_biases_[layer], gradient.biases[layer]);
         }
     }
 
