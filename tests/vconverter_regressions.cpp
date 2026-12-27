@@ -72,6 +72,12 @@ void checkConversions()
         require(converted(), "boolean conversion");
     }
     require(Py_REFCNT(bool_callback.ptr()) == bool_refs, "boolean callable reference must be released");
+    for (const char* body : {"lambda: False", "lambda: 1", "lambda: 'nonempty'", "lambda: None"})
+    {
+        bp::object candidate = bp::eval(body, scope, scope);
+        auto converted = bp::extract<std::function<bool()>>(candidate)();
+        require(!converted(), "only the Python True singleton converts to true");
+    }
 
     auto original = std::make_shared<Item>();
     bp::object wrapper(original);

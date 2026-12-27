@@ -108,11 +108,7 @@ template <typename T = void> std::pair<int, bool> to_int(const std::string& s)
         {
             size_t result;
             int value = std::stoi(s, &result);
-            if (result != s.size())
-            {
-                return std::make_pair(value, false);
-            }
-            return std::make_pair(value, true);
+            return {value, result == s.size()};
         }
         catch (...)
         {

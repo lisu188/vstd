@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <ranges>
@@ -110,6 +111,31 @@ void checkBuilders()
     require(vstd::as_list(1, 2, 3) == std::list<int>({1, 2, 3}), "variadic list retains argument order");
     require(vstd::set(7) == std::set<int>({7}) && vstd::as_list(7).front() == 7,
             "single-argument builders remain supported");
+}
+
+void checkLookupAndErasure()
+{
+    std::list<int> values{1, 2, 2, 3};
+    const auto& fixed = values;
+    static_assert(std::is_same_v<decltype(vstd::get(fixed, 0)), const int*>);
+    require(vstd::get(values, -1) == nullptr && vstd::get(fixed, 4) == nullptr && vstd::get(fixed, 99) == nullptr,
+            "out-of-range lookup");
+    require(vstd::get(values, 0) == &values.front() && vstd::get(fixed, 3) == &values.back(), "borrowed elements");
+    vstd::erase_if(values, [](int x) { return x == 2; });
+    vstd::erase(values, 1, [](int n, int x) { return x >= n; });
+    require(values == std::list{2, 3}, "both erasure helpers stop after one match");
+    require(vstd::ctn(values, 2, [](int a, int b) { return a == b; }), "custom membership predicate");
+
+    int number = 4;
+    vstd::with<void>(&number, [](int* value) { return ++*value; });
+    require(number == 5 && vstd::with<int>(static_cast<int*>(nullptr), [](int* p) { return *p; }) == 0,
+            "with discards results for void and defaults absent values");
+    std::stop_source stop;
+    stop.request_stop();
+    vstd::blocking_queue<int> queue;
+    queue.push(11);
+    require(queue.pop(number, stop.get_token()) && number == 11 && !queue.pop(number, stop.get_token()),
+            "a stopped queue still delivers an available element");
 }
 
 struct CopyProbe
@@ -421,6 +447,11 @@ void checkWideHash()
             "existing narrow hash values are preserved");
 }
 
+static_assert(vstd::is_set<std::set<int>>::value && !vstd::is_map<std::set<int>>::value);
+static_assert(vstd::is_map<std::map<int, int>>::value && !vstd::is_set<std::map<int, int>>::value);
+static_assert(!vstd::is_range<std::string>::value && !vstd::is_range<int>::value);
+static_assert(vstd::is_pure_range<std::vector<int>>::value && vstd::is_container<std::set<int>>::value);
+static_assert(!vstd::is_container<const std::set<int>>::value && !vstd::is_set<std::set<int>, int>::value);
 static_assert(vstd::is_shared_ptr<std::shared_ptr<int>>::value);
 static_assert(vstd::is_shared_ptr<const std::shared_ptr<int>&>::value);
 static_assert(!vstd::is_shared_ptr<std::unique_ptr<int>>::value);
@@ -436,6 +467,7 @@ int main()
         checkArrayLifetime();
         require(Value::live.empty(), "all array test elements are destroyed");
         checkBuilders();
+        checkLookupAndErasure();
         checkContainerCastCopies();
         checkRangeViewCasts();
         checkPointerAndPairCasts();

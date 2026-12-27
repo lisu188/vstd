@@ -80,20 +80,11 @@ template <typename F, typename... Args> constexpr bool borrowsReferenceResult()
     }
 }
 
-template <bool Invocable, typename F, typename... Args> struct CallResultType
-{
-};
-
-template <typename F, typename... Args> struct CallResultType<true, F, Args...>
-{
-    using type =
-        std::conditional_t<!std::is_reference_v<std::invoke_result_t<F&, Args&...>> ||
-                               borrowsReferenceResult<F, Args...>(),
-                           std::invoke_result_t<F&, Args&...>, std::remove_cvref_t<std::invoke_result_t<F&, Args&...>>>;
-};
-
 template <typename F, typename... Args>
-using CallResult = typename CallResultType<std::is_invocable_v<F&, Args&...>, F, Args...>::type;
+    requires std::invocable<F&, Args&...>
+using CallResult =
+    std::conditional_t<!std::is_reference_v<std::invoke_result_t<F&, Args&...>> || borrowsReferenceResult<F, Args...>(),
+                       std::invoke_result_t<F&, Args&...>, std::remove_cvref_t<std::invoke_result_t<F&, Args&...>>>;
 
 template <typename F, typename... Args> constexpr bool canReturnResult()
 {
@@ -149,12 +140,7 @@ template <typename T, typename Container, typename Func> T sum(Container& contai
 
 template <typename T, typename Container> T sum(Container& container)
 {
-    T s = 0;
-    for (auto val : container)
-    {
-        s += val;
-    }
-    return s;
+    return vstd::functional::sum<T>(container, std::identity{});
 }
 
 template <typename Return, typename Container, typename Func> auto map_reduce(Container& container, Func f)

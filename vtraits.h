@@ -37,16 +37,6 @@ using std::is_void;
 
 namespace detail
 {
-template <typename T> struct return_type : public return_type<decltype(&T::operator())>
-{
-};
-
-template <typename ClassType, typename ReturnType, typename... Args>
-struct return_type<ReturnType (ClassType::*)(Args...) const>
-{
-    typedef ReturnType type;
-};
-
 template <size_t i, typename... Args>
     requires(i < sizeof...(Args))
 auto args() -> Args...[i];
@@ -76,15 +66,9 @@ struct function_traits<ReturnType (ClassType::*)(Args...) const>
     typedef typename arg<0>::type first_arg;
 };
 
-template <typename T, typename... Args> class has_insert
+template <typename T, typename... Args> struct has_insert
 {
-    template <typename C, typename = decltype(std::declval<C>().insert(std::declval<Args>()...))>
-    static std::true_type test(int);
-
-    template <typename C> static std::false_type test(...);
-
-  public:
-    static constexpr bool value = decltype(test<T>(0))::value;
+    static constexpr bool value = requires { std::declval<T>().insert(std::declval<Args>()...); };
 };
 
 template <typename Range> struct range_traits
@@ -123,64 +107,55 @@ template <class T, class Enable = void> struct is_shared_ptr : detail::IsSharedP
 {
 };
 
-template <class T, class Enable = void> struct is_set : std::false_type
+namespace detail
+{
+template <typename... E>
+concept default_parameters = (std::is_same_v<E, void> && ...);
+template <typename T>
+concept keyed = requires {
+    typename T::key_type;
+    typename T::value_type;
+};
+template <typename T>
+concept set_like = keyed<T> && std::is_same_v<typename T::key_type, typename T::value_type>;
+template <typename T>
+concept pair_like = requires {
+    typename T::first_type;
+    typename T::second_type;
+};
+template <typename T>
+concept non_string_range = requires { typename T::value_type; } && !is_same_clear<T, std::string>::value;
+template <typename T>
+concept insertable = non_string_range<T> && has_insert<T, typename T::value_type>::value;
+} // namespace detail
+
+template <class T, class Enable = void>
+struct is_set : std::bool_constant<detail::default_parameters<Enable> && detail::set_like<T>>
 {
 };
 
-template <class T>
-struct is_set<T, typename std::enable_if<std::is_same<typename T::key_type, typename T::value_type>::value>::type>
-    : std::true_type
+template <class T, class E1 = void, class E2 = void, class E3 = void>
+struct is_map : std::bool_constant<detail::default_parameters<E1, E2, E3> && detail::keyed<T> && !is_set<T>::value>
 {
 };
 
-template <class T, class E1 = void, class E2 = void, class E3 = void> struct is_map : std::false_type
+template <class T, class E1 = void, class E2 = void>
+struct is_pair : std::bool_constant<detail::default_parameters<E1, E2> && detail::pair_like<T>>
 {
 };
 
-template <class T>
-struct is_map<T, typename enable_if_type<typename T::key_type>::type,
-              typename enable_if_type<typename T::value_type>::type, typename disable_if<is_set<T>::value>::type>
-    : std::true_type
+template <class T, class E1 = void, class E2 = void>
+struct is_range : std::bool_constant<detail::default_parameters<E1, E2> && detail::non_string_range<T>>
 {
 };
 
-template <class T, class E1 = void, class E2 = void> struct is_pair : std::false_type
+template <class T, class E1 = void, class E2 = void, class E3 = void>
+struct is_container : std::bool_constant<detail::default_parameters<E1, E2, E3> && detail::insertable<T>>
 {
 };
 
-template <class T>
-struct is_pair<T, typename enable_if_type<typename T::first_type>::type,
-               typename enable_if_type<typename T::second_type>::type> : std::true_type
-{
-};
-
-template <class T, class E1 = void, class E2 = void> struct is_range : std::false_type
-{
-};
-
-template <class T>
-struct is_range<T, typename enable_if_type<typename T::value_type>::type,
-                typename disable_if<is_same_clear<T, std::string>::value>::type> : std::true_type
-{
-};
-
-template <class T, class E1 = void, class E2 = void, class E3 = void> struct is_container : std::false_type
-{
-};
-
-template <class T>
-struct is_container<T, typename enable_if_type<typename T::value_type>::type,
-                    typename enable_if<has_insert<T, typename T::value_type>::value>::type,
-                    typename disable_if<is_same_clear<T, std::string>::value>::type> : std::true_type
-{
-};
-
-template <class T, class E1 = void> struct is_pure_range : std::false_type
-{
-};
-
-template <class T>
-struct is_pure_range<T, typename std::enable_if<is_range<T>::value && !is_container<T>::value>::type> : std::true_type
+template <class T, class E1 = void>
+struct is_pure_range : std::bool_constant<std::is_same_v<E1, void> && is_range<T>::value && !is_container<T>::value>
 {
 };
 } // namespace vstd
