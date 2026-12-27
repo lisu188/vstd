@@ -301,6 +301,14 @@ class state_base : public std::enable_shared_from_this<state_base>
 
     void setError(std::exception_ptr error)
     {
+        settle([&] { resultError = error; });
+    }
+
+    std::coroutine_handle<> frame;
+
+  protected:
+    template <typename Store> void settle(Store store)
+    {
         std::vector<scheduler::function> callbacks;
         {
             std::lock_guard lock(resultMutex);
@@ -308,16 +316,12 @@ class state_base : public std::enable_shared_from_this<state_base>
             {
                 return;
             }
-            resultError = error;
+            store();
             settled = true;
             callbacks.swap(resultCallbacks);
         }
         notify(callbacks);
     }
-
-    std::coroutine_handle<> frame;
-
-  protected:
     void waitResult() const
     {
         if (ownsCurrentExecution())
@@ -381,18 +385,7 @@ template <typename T> class state final : public state_base
 
     void setValue(T result)
     {
-        std::vector<scheduler::function> callbacks;
-        {
-            std::lock_guard lock(resultMutex);
-            if (settled)
-            {
-                return;
-            }
-            value.emplace(std::move(result));
-            settled = true;
-            callbacks.swap(resultCallbacks);
-        }
-        notify(callbacks);
+        settle([&] { value.emplace(std::move(result)); });
     }
 
     T get() const
@@ -411,17 +404,7 @@ template <> class state<void> final : public state_base
   public:
     void setValue()
     {
-        std::vector<scheduler::function> callbacks;
-        {
-            std::lock_guard lock(resultMutex);
-            if (settled)
-            {
-                return;
-            }
-            settled = true;
-            callbacks.swap(resultCallbacks);
-        }
-        notify(callbacks);
+        settle([] {});
     }
     void get() const
     {
@@ -641,6 +624,17 @@ class suspension
                                                        });
     }
 
+    auto completionCallback() const
+    {
+        return [weak = std::weak_ptr{pending}](auto&&...)
+        {
+            if (auto active = weak.lock())
+            {
+                active->complete();
+            }
+        };
+    }
+
     std::shared_ptr<operation> pending;
     std::unique_ptr<stop_callback> cancellation;
 };
@@ -712,15 +706,7 @@ template <typename T = void> class task_handle
         {
             auto state = frame.promise().getTaskState();
             this->prepare(frame, state->getScheduler());
-            std::weak_ptr<task_detail::operation> weak = this->pending;
-            target->onReady(
-                [weak]
-                {
-                    if (auto operation = weak.lock())
-                    {
-                        operation->complete();
-                    }
-                });
+            target->onReady(this->completionCallback());
         }
         T await_resume() const
         {
@@ -753,16 +739,7 @@ template <typename T = void> class task_handle
             // Execution joins deliberately remain non-cancellable: settlement is not proof of teardown.
             auto state = frame.promise().getTaskState();
             this->pending = std::make_shared<task_detail::operation>(state, state->getScheduler());
-            std::weak_ptr<task_detail::operation> weak = this->pending;
-            target->onReady(
-                [weak]
-                {
-                    if (auto operation = weak.lock())
-                    {
-                        operation->complete();
-                    }
-                },
-                true);
+            target->onReady(this->completionCallback(), true);
         }
         void await_resume() const
         {
@@ -837,26 +814,13 @@ template <typename T> class task
     {
       public:
         explicit awaiter(std::shared_ptr<task_detail::state<T>> child) : child(std::move(child)) {}
-        bool await_ready() const noexcept
-        {
-            return false;
-        }
         template <typename Promise> void await_suspend(std::coroutine_handle<Promise> frame)
         {
             auto parent = frame.promise().getTaskState();
             child->setParent(parent);
             child->setScheduler(parent->getScheduler());
             this->pending = std::make_shared<task_detail::operation>(parent, parent->getScheduler());
-            std::weak_ptr<task_detail::operation> weak_operation = this->pending;
-            child->onReady(
-                [weak_operation]
-                {
-                    if (auto operation = weak_operation.lock())
-                    {
-                        operation->complete();
-                    }
-                },
-                true);
+            child->onReady(this->completionCallback(), true);
             std::weak_ptr<task_detail::state<T>> weak = child;
             cancellation = std::make_unique<task_detail::stop_callback>(parent->stopToken(),
                                                                         [weak]
@@ -1123,17 +1087,9 @@ template <typename Loop> class delay_awaiter : public task_detail::suspension
     template <typename Promise> void await_suspend(std::coroutine_handle<Promise> frame)
     {
         this->prepare(frame, frame.promise().getTaskState()->getScheduler());
-        std::weak_ptr<task_detail::operation> weak = this->pending;
         const auto milliseconds =
             std::clamp<std::chrono::milliseconds::rep>(delay.count(), 0, std::numeric_limits<int>::max());
-        connection = loop->scheduleAfter(static_cast<int>(milliseconds),
-                                         [weak]
-                                         {
-                                             if (auto operation = weak.lock())
-                                             {
-                                                 operation->complete();
-                                             }
-                                         });
+        connection = loop->scheduleAfter(static_cast<int>(milliseconds), this->completionCallback());
     }
 
   private:
@@ -1185,13 +1141,7 @@ template <typename Loop, typename Predicate> class condition_awaiter : public ta
                 }
                 return true;
             },
-            [weak]
-            {
-                if (auto operation = weak.lock())
-                {
-                    operation->complete();
-                }
-            });
+            this->completionCallback());
     }
 
   private:
@@ -1212,15 +1162,7 @@ template <typename Loop> class frame_awaiter : public task_detail::suspension
     template <typename Promise> void await_suspend(std::coroutine_handle<Promise> frame)
     {
         this->prepare(frame, frame.promise().getTaskState()->getScheduler());
-        std::weak_ptr<task_detail::operation> weak = this->pending;
-        connection = loop->connectFrameCallback(
-            [weak](int)
-            {
-                if (auto operation = weak.lock())
-                {
-                    operation->complete();
-                }
-            });
+        connection = loop->connectFrameCallback(this->completionCallback());
     }
 
   private:
