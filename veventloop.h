@@ -278,26 +278,7 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
 
     connection connectFrameCallback(const std::function<void(int)>& function)
     {
-        const auto id = nextId.fetch_add(1, std::memory_order_relaxed);
-        auto callback = std::make_shared<frame_callback>(id, function);
-        {
-            std::lock_guard lock(callbackMutex);
-            frameCallbackList.push_back(callback);
-        }
-        std::weak_ptr<event_loop> weakLoop = this->weak_from_this();
-        std::weak_ptr<frame_callback> weakCallback = callback;
-        return connection(
-            [weakLoop, weakCallback, id]()
-            {
-                if (auto callback = weakCallback.lock())
-                {
-                    callback->cancelled.store(true, std::memory_order_release);
-                }
-                if (auto loop = weakLoop.lock())
-                {
-                    loop->removeFrameCallback(id);
-                }
-            });
+        return connectCallback(&event_loop::frameCallbackList, function);
     }
 
     void registerFrameCallback(const std::function<void(int)>& function)
@@ -307,26 +288,7 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
 
     connection connectEventCallback(const std::function<bool(SDL_Event*)>& function)
     {
-        const auto id = nextId.fetch_add(1, std::memory_order_relaxed);
-        auto callback = std::make_shared<event_callback>(id, function);
-        {
-            std::lock_guard lock(callbackMutex);
-            eventCallbackList.push_back(callback);
-        }
-        std::weak_ptr<event_loop> weakLoop = this->weak_from_this();
-        std::weak_ptr<event_callback> weakCallback = callback;
-        return connection(
-            [weakLoop, weakCallback, id]()
-            {
-                if (auto callback = weakCallback.lock())
-                {
-                    callback->cancelled.store(true, std::memory_order_release);
-                }
-                if (auto loop = weakLoop.lock())
-                {
-                    loop->removeEventCallback(id);
-                }
-            });
+        return connectCallback(&event_loop::eventCallbackList, function);
     }
 
     void registerEventCallback(const std::function<bool(SDL_Event*)>& function)
@@ -721,27 +683,32 @@ template <typename T = void> class event_loop : public std::enable_shared_from_t
     bool removeCondition(std::size_t id)
     {
         std::lock_guard lock(conditionalMutex);
-        for (auto iterator = conditionalQueue.begin(); iterator != conditionalQueue.end(); ++iterator)
+        return std::erase_if(conditionalQueue, [id](const auto& item) { return item->id == id; }) != 0;
+    }
+
+    template <typename List, typename Function>
+    connection connectCallback(List event_loop::* members, const Function& function)
+    {
+        using Callback = typename List::value_type::element_type;
+        const auto id = nextId.fetch_add(1, std::memory_order_relaxed);
+        auto callback = std::make_shared<Callback>(id, function);
         {
-            if ((*iterator)->id == id)
-            {
-                conditionalQueue.erase(iterator);
-                return true;
-            }
+            std::lock_guard lock(callbackMutex);
+            (this->*members).push_back(callback);
         }
-        return false;
-    }
-
-    void removeFrameCallback(std::size_t id)
-    {
-        std::lock_guard lock(callbackMutex);
-        frameCallbackList.remove_if([id](const auto& item) { return item->id == id; });
-    }
-
-    void removeEventCallback(std::size_t id)
-    {
-        std::lock_guard lock(callbackMutex);
-        eventCallbackList.remove_if([id](const auto& item) { return item->id == id; });
+        return connection(
+            [loop = this->weak_from_this(), weak = std::weak_ptr{callback}, members, id]
+            {
+                if (auto registered = weak.lock())
+                {
+                    registered->cancelled.store(true, std::memory_order_release);
+                }
+                if (auto owner = loop.lock())
+                {
+                    std::lock_guard lock(owner->callbackMutex);
+                    std::erase_if((*owner).*members, [id](const auto& item) { return item->id == id; });
+                }
+            });
     }
 
     clock::time_point lastFrameTime;
