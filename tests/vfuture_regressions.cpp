@@ -120,6 +120,51 @@ struct CountedThrowingCopy
     CountedThrowingCopy& operator=(CountedThrowingCopy&&) = default;
 };
 
+void testAggregateInputs()
+{
+    using Empty = std::shared_ptr<vstd::future<void, void>>;
+    using Value = std::shared_ptr<vstd::future<int, void>>;
+    assert(vstd::when_all(std::vector<Empty>{})->get() == nullptr);
+    assert(vstd::when_all(std::vector<Value>{})->get().empty());
+    assert(vstd::when_all(std::vector<Empty>{nullptr})->hasError());
+    assert(vstd::when_all(std::vector<Value>{nullptr})->hasError());
+
+    auto call = vstd::detail::make_now(vstd::make_function([] { return 11; }));
+    auto first = std::make_shared<vstd::future<int, void>>(call, false);
+    auto ordered = vstd::when_all(std::vector{first, vstd::make_ready_future(22), first});
+    assert(!ordered->isReady());
+    call->call();
+    assert((ordered->get() == std::vector{11, 22, 11}));
+}
+
+void testVoidObservers()
+{
+    auto call = vstd::detail::make_now(vstd::make_function([] {}));
+    auto source = std::make_shared<vstd::future<void, void>>(call, false);
+    auto all = vstd::when_all<void>(std::vector{source, vstd::make_ready_future()});
+    int observed = 0;
+    source->onComplete([] { throw std::logic_error("success callback"); },
+                       [&](std::exception_ptr)
+                       {
+                           ++observed;
+                           throw std::runtime_error("failure callback");
+                       });
+    auto chain = source->thenNow([] { return 42; })->thenNow([&](int value) { observed += value; });
+    assert(!all->isReady());
+    call->call();
+    assert(observed == 43 && all->get() == nullptr && chain->get() == nullptr);
+    try
+    {
+        source->onComplete([] { throw std::logic_error("success callback"); },
+                           [](std::exception_ptr) { throw std::runtime_error("late callback"); });
+        assert(false);
+    }
+    catch (const std::runtime_error& error)
+    {
+        assert(std::string(error.what()) == "late callback");
+    }
+}
+
 void testCancellationObservers()
 {
     auto call = vstd::detail::make_now(vstd::make_function([]() { return 1; }));
@@ -265,6 +310,8 @@ void testReadyResultCopyFailure()
 
 int main()
 {
+    testAggregateInputs();
+    testVoidObservers();
     testCancellationObservers();
     testResultCopyFailure();
     testAggregateCopyFailure();

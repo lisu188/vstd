@@ -56,61 +56,35 @@ concept future_callable = requires {
     typename vstd::function_traits<G>::first_arg;
 };
 
-template <typename G>
-concept returns_void = future_callable<G> && void_type<typename vstd::function_traits<G>::return_type>;
-
-template <typename G>
-concept returns_value = future_callable<G> && non_void_type<typename vstd::function_traits<G>::return_type>;
-
-template <typename G>
-concept takes_void = future_callable<G> && void_type<typename vstd::function_traits<G>::first_arg>;
-
-template <typename G>
-concept takes_value = future_callable<G> && non_void_type<typename vstd::function_traits<G>::first_arg>;
-
-template <future_callable G>
-    requires returns_void<G> && takes_void<G>
-auto normalize(G f)
+template <future_callable G> auto normalize(G f)
 {
-    return [f](void*) -> void*
+    using arg = typename function_traits<G>::first_arg;
+    using result = typename function_traits<G>::return_type;
+    if constexpr (void_type<result>)
     {
-        f();
-        return nullptr;
-    };
-}
-
-template <future_callable G>
-    requires returns_value<G> && takes_void<G>
-auto normalize(G f)
-{
-    return [f](void*) { return f(); };
-}
-
-template <future_callable G>
-    requires returns_void<G> && takes_value<G>
-auto normalize(G f)
-{
-    using argument_type = typename vstd::function_traits<G>::first_arg;
-    return [f](argument_type t) -> void*
+        using input = std::conditional_t<void_type<arg>, void*, arg>;
+        return [f](input value) -> void*
+        {
+            if constexpr (void_type<arg>)
+            {
+                f();
+            }
+            else
+            {
+                f(value);
+            }
+            return nullptr;
+        };
+    }
+    else if constexpr (void_type<arg>)
     {
-        f(t);
-        return nullptr;
-    };
+        return [f](void*) { return f(); };
+    }
+    else
+    {
+        return f;
+    }
 }
-
-template <future_callable G>
-    requires returns_value<G> && takes_value<G>
-auto normalize(G f)
-{
-    return f;
-}
-
-template <future_callable sig> struct normalized_function
-{
-    typedef std::function<typename function_traits<decltype(normalize(std::declval<sig>()))>::return_type(
-        typename function_traits<decltype(normalize(std::declval<sig>()))>::first_arg)>
-        type;
-};
 
 template <typename ret, typename arg> struct function_type
 {
@@ -134,7 +108,7 @@ template <typename return_type, typename argument_type>
 class ccall : public std::enable_shared_from_this<ccall<return_type, argument_type>>
 {
     typedef typename function_type<return_type, argument_type>::type function_target;
-    typedef typename normalized_function<function_target>::type normalized_target;
+    using normalized_target = decltype(std::function{normalize(std::declval<function_target>())});
     using normalized_return_type = typename function_traits<normalized_target>::return_type;
     typedef std::function<void(normalized_return_type)> on_result;
     typedef std::function<void(std::exception_ptr)> on_error;
@@ -145,6 +119,25 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
     {
         on_result success;
         on_error failure;
+
+        void deliver(std::optional<stored_return_type>& value, std::exception_ptr error)
+        {
+            if (!error && success)
+            {
+                try
+                {
+                    success(*value);
+                }
+                catch (...)
+                {
+                    error = std::current_exception();
+                }
+            }
+            if (error && failure)
+            {
+                failure(error);
+            }
+        }
     };
 
   public:
@@ -184,115 +177,9 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
         argument.emplace(nullptr);
     }
 
-    template <typename X = return_type>
-        requires non_void_type<X>
-    void setResult(X value)
+    void setResult(stored_return_type value = {})
     {
-        std::vector<continuation> callbacks;
-        std::optional<X> callbackValue;
-        std::exception_ptr error;
-        {
-            std::unique_lock lock(mutex);
-            if (state != future_state::pending)
-            {
-                return;
-            }
-            try
-            {
-                result.emplace(std::move(value));
-                callbackValue.emplace(*result);
-                state = future_state::value;
-            }
-            catch (...)
-            {
-                error = std::current_exception();
-                exception = error;
-                result.reset();
-                state = future_state::exception;
-            }
-            callbacks.swap(continuations);
-        }
-        condition.notify_all();
-        for (auto& callback : callbacks)
-        {
-            if (error)
-            {
-                if (callback.failure)
-                {
-                    try
-                    {
-                        callback.failure(error);
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-                continue;
-            }
-            if (!callback.success)
-            {
-                continue;
-            }
-            try
-            {
-                callback.success(*callbackValue);
-            }
-            catch (...)
-            {
-                if (callback.failure)
-                {
-                    try
-                    {
-                        callback.failure(std::current_exception());
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-        }
-    }
-
-    template <typename X = return_type>
-        requires void_type<X>
-    void setResult()
-    {
-        std::vector<continuation> callbacks;
-        {
-            std::unique_lock lock(mutex);
-            if (state != future_state::pending)
-            {
-                return;
-            }
-            result.emplace(nullptr);
-            state = future_state::value;
-            callbacks.swap(continuations);
-        }
-        condition.notify_all();
-        for (auto& callback : callbacks)
-        {
-            if (!callback.success)
-            {
-                continue;
-            }
-            try
-            {
-                callback.success(nullptr);
-            }
-            catch (...)
-            {
-                if (callback.failure)
-                {
-                    try
-                    {
-                        callback.failure(std::current_exception());
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-        }
+        settle(future_state::value, {}, std::move(value));
     }
 
     void setException(std::exception_ptr error)
@@ -301,81 +188,20 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
         {
             error = std::make_exception_ptr(std::runtime_error("future failed without an exception"));
         }
-        std::vector<continuation> callbacks;
-        {
-            std::unique_lock lock(mutex);
-            if (state != future_state::pending)
-            {
-                return;
-            }
-            exception = error;
-            state = future_state::exception;
-            callbacks.swap(continuations);
-        }
-        condition.notify_all();
-        for (auto& callback : callbacks)
-        {
-            if (callback.failure)
-            {
-                try
-                {
-                    callback.failure(error);
-                }
-                catch (...)
-                {
-                }
-            }
-        }
+        settle(future_state::exception, error);
     }
 
     void cancel()
     {
-        auto error = std::make_exception_ptr(future_cancelled());
-        std::vector<continuation> callbacks;
-        {
-            std::unique_lock lock(mutex);
-            if (state != future_state::pending)
-            {
-                return;
-            }
-            exception = error;
-            state = future_state::cancelled;
-            callbacks.swap(continuations);
-        }
-        condition.notify_all();
-        for (auto& callback : callbacks)
-        {
-            if (callback.failure)
-            {
-                try
-                {
-                    callback.failure(error);
-                }
-                catch (...)
-                {
-                }
-            }
-        }
+        settle(future_state::cancelled, std::make_exception_ptr(future_cancelled()));
     }
 
-    template <typename X = return_type>
-        requires non_void_type<X>
-    X getResult()
+    normalized_return_type getResult()
     {
         std::unique_lock lock(mutex);
-        condition.wait(lock, [this]() { return state != future_state::pending; });
+        condition.wait(lock, [this] { return state != future_state::pending; });
         rethrowIfFailed();
         return *result;
-    }
-
-    template <typename X = return_type>
-        requires void_type<X>
-    void* getResult()
-    {
-        std::unique_lock lock(mutex);
-        condition.wait(lock, [this]() { return state != future_state::pending; });
-        rethrowIfFailed();
-        return nullptr;
     }
 
     void wait()
@@ -451,67 +277,75 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
 
     void onSettled(on_result success, on_error failure)
     {
-        future_state settledState;
-        std::optional<stored_return_type> settledResult;
-        std::exception_ptr settledException;
+        continuation callback{std::move(success), std::move(failure)};
+        std::optional<stored_return_type> value;
+        std::exception_ptr error;
         {
-            std::unique_lock lock(mutex);
+            std::lock_guard lock(mutex);
             if (state == future_state::pending)
             {
-                continuations.push_back({std::move(success), std::move(failure)});
+                continuations.push_back(std::move(callback));
                 return;
             }
-            settledState = state;
-            settledException = exception;
-            if constexpr (non_void_type<return_type>)
+            error = exception;
+            if (!error)
             {
-                if (settledState == future_state::value)
+                try
                 {
-                    try
-                    {
-                        settledResult.emplace(*result);
-                    }
-                    catch (...)
-                    {
-                        settledState = future_state::exception;
-                        settledException = std::current_exception();
-                    }
+                    value.emplace(*result);
+                }
+                catch (...)
+                {
+                    error = std::current_exception();
                 }
             }
         }
-
-        if (settledState == future_state::value)
-        {
-            if (!success)
-            {
-                return;
-            }
-            try
-            {
-                if constexpr (void_type<return_type>)
-                {
-                    success(nullptr);
-                }
-                else
-                {
-                    success(*settledResult);
-                }
-            }
-            catch (...)
-            {
-                if (failure)
-                {
-                    failure(std::current_exception());
-                }
-            }
-        }
-        else if (failure)
-        {
-            failure(settledException);
-        }
+        // A failure handler registered after settlement may throw to its caller.
+        callback.deliver(value, error);
     }
 
   private:
+    template <typename... Values> void settle(future_state next, std::exception_ptr error, Values&&... values)
+    {
+        std::vector<continuation> callbacks;
+        std::optional<stored_return_type> snapshot;
+        {
+            std::lock_guard lock(mutex);
+            if (state != future_state::pending)
+            {
+                return;
+            }
+            if constexpr (sizeof...(Values) != 0)
+            {
+                try
+                {
+                    result.emplace(std::forward<Values>(values)...);
+                    snapshot.emplace(*result);
+                }
+                catch (...)
+                {
+                    error = std::current_exception();
+                    result.reset();
+                    next = future_state::exception;
+                }
+            }
+            exception = error;
+            state = next;
+            callbacks.swap(continuations);
+        }
+        condition.notify_all();
+        for (auto& callback : callbacks)
+        {
+            try
+            {
+                callback.deliver(snapshot, error);
+            }
+            catch (...)
+            {
+                // A throwing failure handler must not starve other queued observers.
+            }
+        }
+    }
     void rethrowIfFailed() const
     {
         if (state == future_state::exception || state == future_state::cancelled)
@@ -520,18 +354,16 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
         }
     }
 
-    template <typename X = argument_type>
-        requires non_void_type<X>
-    X getNormalizedArgument()
+    auto getNormalizedArgument()
     {
-        return getArgument();
-    }
-
-    template <typename X = argument_type>
-        requires void_type<X>
-    void* getNormalizedArgument()
-    {
-        return nullptr;
+        if constexpr (non_void_type<argument_type>)
+        {
+            return getArgument();
+        }
+        else
+        {
+            return static_cast<void*>(nullptr);
+        }
     }
 
     mutable std::mutex mutex;
@@ -546,25 +378,22 @@ class ccall : public std::enable_shared_from_this<ccall<return_type, argument_ty
     std::function<void(std::function<void()>)> _caller;
 };
 
-template <future_callable func> auto make_async(func f)
+template <future_callable F>
+using call_for = ccall<typename function_traits<F>::return_type, typename function_traits<F>::first_arg>;
+
+template <future_callable F> auto make_async(F f)
 {
-    return std::make_shared<
-        ccall<typename function_traits<func>::return_type, typename function_traits<func>::first_arg>>(
-        f, call_async<std::function<void()>>);
+    return std::make_shared<call_for<F>>(f, call_async<std::function<void()>>);
 }
 
-template <future_callable func> auto make_later(func f)
+template <future_callable F> auto make_later(F f)
 {
-    return std::make_shared<
-        ccall<typename function_traits<func>::return_type, typename function_traits<func>::first_arg>>(
-        f, call_later<std::function<void()>>);
+    return std::make_shared<call_for<F>>(f, call_later<std::function<void()>>);
 }
 
-template <future_callable func> auto make_now(func f)
+template <future_callable F> auto make_now(F f)
 {
-    return std::make_shared<
-        ccall<typename function_traits<func>::return_type, typename function_traits<func>::first_arg>>(
-        f, call_now<std::function<void()>>);
+    return std::make_shared<call_for<F>>(f, call_now<std::function<void()>>);
 }
 } // namespace detail
 
@@ -714,159 +543,102 @@ auto wrap_async(F f)
     return [f](Arg a) { return async(vstd::bind(f, a)); };
 }
 
-template <typename T, typename Arg>
-auto when_all(const std::vector<std::shared_ptr<future<T, Arg>>>& futures)
-    requires detail::non_void_type<T>
+namespace detail
 {
-    using result_type = std::vector<T>;
-    auto completion = detail::make_now(vstd::make_function([]() -> result_type { return {}; }));
+template <typename T, typename Arg> auto when_all_impl(const std::vector<std::shared_ptr<future<T, Arg>>>& futures)
+{
+    using result_type = std::conditional_t<void_type<T>, void, std::vector<T>>;
+    auto completion = make_now(vstd::make_function([]() -> result_type { return result_type(); }));
     auto result = std::make_shared<future<result_type, void>>(completion, false);
-
-    struct state_type
-    {
-        std::mutex mutex;
-        std::size_t remaining = 0;
-        bool settled = false;
-        std::vector<std::optional<T>> values;
-        std::shared_ptr<detail::ccall<result_type, void>> completion;
-    };
-
-    auto state = std::make_shared<state_type>();
-    state->remaining = futures.size();
-    state->values.resize(futures.size());
-    state->completion = completion;
-
-    if (futures.empty())
-    {
-        completion->setResult({});
-        return result;
-    }
-
-    for (std::size_t index = 0; index < futures.size(); ++index)
-    {
-        auto current = futures[index];
-        if (!current)
-        {
-            completion->setException(std::make_exception_ptr(std::invalid_argument("when_all received null future")));
-            return result;
-        }
-        current->onComplete(
-            [state, index](T value)
-            {
-                std::optional<result_type> ready;
-                {
-                    std::unique_lock lock(state->mutex);
-                    if (state->settled)
-                    {
-                        return;
-                    }
-                    state->values[index] = std::move(value);
-                    if (--state->remaining == 0)
-                    {
-                        result_type values;
-                        values.reserve(state->values.size());
-                        for (auto& item : state->values)
-                        {
-                            values.push_back(*item);
-                        }
-                        ready = std::move(values);
-                        state->settled = true;
-                    }
-                }
-                if (ready)
-                {
-                    state->completion->setResult(std::move(*ready));
-                }
-            },
-            [state](std::exception_ptr error)
-            {
-                bool fail = false;
-                {
-                    std::unique_lock lock(state->mutex);
-                    if (!state->settled)
-                    {
-                        state->settled = true;
-                        fail = true;
-                    }
-                }
-                if (fail)
-                {
-                    state->completion->setException(error);
-                }
-            });
-    }
-    return result;
-}
-
-template <typename Arg> auto when_all(const std::vector<std::shared_ptr<future<void, Arg>>>& futures)
-{
-    auto completion = detail::make_now(vstd::make_function([]() {}));
-    auto result = std::make_shared<future<void, void>>(completion, false);
-
-    struct state_type
-    {
-        std::mutex mutex;
-        std::size_t remaining = 0;
-        bool settled = false;
-        std::shared_ptr<detail::ccall<void, void>> completion;
-    };
-
-    auto state = std::make_shared<state_type>();
-    state->remaining = futures.size();
-    state->completion = completion;
-
     if (futures.empty())
     {
         completion->setResult();
         return result;
     }
 
-    for (const auto& current : futures)
+    struct state_type
     {
+        std::mutex mutex;
+        std::size_t remaining;
+        bool settled = false;
+        std::conditional_t<void_type<T>, std::nullptr_t, std::vector<std::optional<T>>> values;
+    };
+    auto state = std::make_shared<state_type>();
+    state->remaining = futures.size();
+    if constexpr (non_void_type<T>)
+    {
+        state->values.resize(futures.size());
+    }
+
+    auto fail = [state, completion](std::exception_ptr error)
+    {
+        std::unique_lock lock(state->mutex);
+        if (!std::exchange(state->settled, true))
+        {
+            lock.unlock();
+            completion->setException(error);
+        }
+    };
+    for (std::size_t index = 0; index < futures.size(); ++index)
+    {
+        const auto& current = futures[index];
         if (!current)
         {
             completion->setException(std::make_exception_ptr(std::invalid_argument("when_all received null future")));
             return result;
         }
         current->onComplete(
-            [state]()
+            [state, completion, index](auto... value)
             {
-                bool ready = false;
+                std::unique_lock lock(state->mutex);
+                if (state->settled)
                 {
-                    std::unique_lock lock(state->mutex);
-                    if (state->settled)
-                    {
-                        return;
-                    }
-                    if (--state->remaining == 0)
-                    {
-                        state->settled = true;
-                        ready = true;
-                    }
+                    return;
                 }
-                if (ready)
+                if constexpr (non_void_type<T>)
                 {
-                    state->completion->setResult();
+                    state->values[index] = std::move(value...[0]);
+                }
+                if (--state->remaining != 0)
+                {
+                    return;
+                }
+                if constexpr (void_type<T>)
+                {
+                    state->settled = true;
+                    lock.unlock();
+                    completion->setResult();
+                }
+                else
+                {
+                    result_type ordered;
+                    ordered.reserve(state->values.size());
+                    for (auto& item : state->values)
+                    {
+                        ordered.push_back(*item);
+                    }
+                    // Commit only after every copy succeeds. A throw must still reach fail().
+                    state->settled = true;
+                    lock.unlock();
+                    completion->setResult(std::move(ordered));
                 }
             },
-            [state](std::exception_ptr error)
-            {
-                bool fail = false;
-                {
-                    std::unique_lock lock(state->mutex);
-                    if (!state->settled)
-                    {
-                        state->settled = true;
-                        fail = true;
-                    }
-                }
-                if (fail)
-                {
-                    state->completion->setException(error);
-                }
-            });
+            fail);
     }
     return result;
+}
+} // namespace detail
+
+template <typename T, typename Arg>
+auto when_all(const std::vector<std::shared_ptr<future<T, Arg>>>& futures)
+    requires detail::non_void_type<T>
+{
+    return detail::when_all_impl(futures);
+}
+
+template <typename Arg> auto when_all(const std::vector<std::shared_ptr<future<void, Arg>>>& futures)
+{
+    return detail::when_all_impl(futures);
 }
 
 template <typename Range> auto join(Range range)
