@@ -24,7 +24,6 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 
 namespace vstd
@@ -101,18 +100,11 @@ class logger
     inline static std::unique_ptr<std::ofstream> _file_stream;
     inline static std::mutex _mutex;
 
-    template <typename T, typename U, typename... Args> static void log(T t, U u, Args... args)
+    template <typename... Args> static void log(const char* level, Args... args)
     {
-        std::stringstream stream;
-        stream << vstd::str(t) << " " << vstd::str(u);
-        log(stream.str(), args...);
-    }
-
-    template <typename T> static void log(T t)
-    {
-        std::stringstream stream;
-        stream << t;
-        write_line(stream.str());
+        std::string line = level;
+        ((line += ' ', line += vstd::str(args)), ...);
+        write_line(line);
     }
 
     static void write_line(const std::string& line)
@@ -127,14 +119,8 @@ class logger
             std::cerr << line << std::endl;
             break;
         case sink::file_sink:
-            if (_file_stream && _file_stream->is_open())
-            {
-                (*_file_stream) << line << std::endl;
-            }
-            else
-            {
-                std::cerr << line << std::endl;
-            }
+            (_file_stream && _file_stream->is_open() ? static_cast<std::ostream&>(*_file_stream) : std::cerr)
+                << line << std::endl;
             break;
         case sink::disabled:
             break;

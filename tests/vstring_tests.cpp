@@ -1,8 +1,10 @@
+#include "vlogger.h"
 #include "vstring.h"
 
 #include <climits>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -93,6 +95,13 @@ void checkStringableLifetime()
     require(destroyed, "deleting through stringable destroys the derived object");
     std::shared_ptr<vstd::stringable> value = std::make_shared<StringValue>(destroyed);
     require(vstd::str(value) == "value", "shared stringable conversion");
+
+    std::ostringstream output;
+    auto* original = std::cout.rdbuf(output.rdbuf());
+    vstd::logger::info();
+    vstd::logger::warning(1, "test", 2.5, value);
+    std::cout.rdbuf(original);
+    require(output.str() == "INFO:\nWARNING: 1 test 2.5 value\n", "logger spacing and per-argument conversion");
 }
 } // namespace
 

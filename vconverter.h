@@ -22,6 +22,7 @@
 #include "vfunctional.h"
 #include <boost/python.hpp>
 #include <functional>
+#include <type_traits>
 
 namespace vstd
 {
@@ -31,55 +32,28 @@ template <typename Ret, typename... Args> struct builder
 {
     static void build(PyObject* obj_ptr, boost::python::converter::rvalue_from_python_stage1_data* data)
     {
-        help(obj_ptr, data);
-    }
-
-    template <typename R = Ret>
-    static void help(PyObject* obj_ptr, boost::python::converter::rvalue_from_python_stage1_data* data,
-                     typename vstd::disable_if<vstd::is_shared_ptr<R>::value>::type* = 0)
-    {
-        void* storage =
-            ((boost::python::converter::rvalue_from_python_storage<std::function<R(Args...)>>*)data)->storage.bytes;
-        boost::python::object func = boost::python::object(boost::python::handle<>(boost::python::borrowed(obj_ptr)));
-        new (storage)
-            std::function<R(Args...)>([func](Args... args) { return boost::python::extract<R>(func(args...))(); });
-        data->convertible = storage;
-    }
-
-    template <typename R = Ret>
-    static void help(PyObject* obj_ptr, boost::python::converter::rvalue_from_python_stage1_data* data,
-                     typename vstd::enable_if<vstd::is_shared_ptr<R>::value>::type* = 0)
-    {
-        void* storage =
-            ((boost::python::converter::rvalue_from_python_storage<std::function<R(Args...)>>*)data)->storage.bytes;
-        boost::python::object func = boost::python::object(boost::python::handle<>(boost::python::borrowed(obj_ptr)));
-        new (storage)
-            std::function<R(Args...)>([func](Args... args) { return boost::python::extract<R>(func(args...))(); });
-        data->convertible = storage;
-    }
-};
-
-template <typename... Args> struct builder<void, Args...>
-{
-    static void build(PyObject* obj_ptr, boost::python::converter::rvalue_from_python_stage1_data* data)
-    {
-        void* storage =
-            ((boost::python::converter::rvalue_from_python_storage<std::function<void(Args...)>>*)data)->storage.bytes;
-        boost::python::object func = boost::python::object(boost::python::handle<>(boost::python::borrowed(obj_ptr)));
-        new (storage) std::function<void(Args...)>([func](Args... args) { func(args...); });
-        data->convertible = storage;
-    }
-};
-
-template <typename... Args> struct builder<bool, Args...>
-{
-    static void build(PyObject* obj_ptr, boost::python::converter::rvalue_from_python_stage1_data* data)
-    {
-        void* storage =
-            ((boost::python::converter::rvalue_from_python_storage<std::function<bool(Args...)>>*)data)->storage.bytes;
-        boost::python::object func = boost::python::object(boost::python::handle<>(boost::python::borrowed(obj_ptr)));
-        new (storage) std::function<bool(Args...)>([func](Args... args) { return func(args...).ptr() == Py_True; });
-        data->convertible = storage;
+        namespace bp = boost::python;
+        using callback = std::function<Ret(Args...)>;
+        using storage = bp::converter::rvalue_from_python_storage<callback>;
+        auto* target = reinterpret_cast<storage*>(data)->storage.bytes;
+        bp::object func{bp::handle<>(bp::borrowed(obj_ptr))};
+        new (target) callback(
+            [func](Args... args)
+            {
+                if constexpr (std::is_void_v<Ret>)
+                {
+                    func(args...);
+                }
+                else if constexpr (std::is_same_v<Ret, bool>)
+                {
+                    return func(args...).ptr() == Py_True;
+                }
+                else
+                {
+                    return bp::extract<Ret>(func(args...))();
+                }
+            });
+        data->convertible = target;
     }
 };
 
@@ -107,23 +81,12 @@ template <class Source, class Target> struct implicit_cast
         data->convertible = storage;
     }
 };
-} // namespace detail
-
-namespace detail
-{
 template <typename Ret, typename... Args> struct function_converter
 {
     function_converter()
     {
         boost::python::converter::registry::push_back(
-            [](PyObject* obj_ptr) -> void*
-            {
-                if (PyCallable_Check(obj_ptr))
-                {
-                    return obj_ptr;
-                }
-                return nullptr;
-            },
+            [](PyObject* obj) -> void* { return PyCallable_Check(obj) ? obj : nullptr; },
             detail::builder<Ret, Args...>::build, boost::python::type_id<std::function<Ret(Args...)>>());
     }
 };

@@ -235,6 +235,8 @@ static_assert(!CanBorrowAny<const int&, const std::any>);
 
 void checkCallableKinds()
 {
+    std::vector<int> numbers{1, 2, 3};
+    require(vstd::functional::sum<int>(numbers) == 6, "plain sum uses the identity projection");
     require(vstd::functional::call(add, 2, 3) == 5, "function pointer invocation");
     require(vstd::functional::call([](auto left, auto right) { return left + right; }, 4, 5) == 9,
             "generic lambda invocation");

@@ -34,6 +34,7 @@
 #include <mutex>
 #include <queue>
 #include <random>
+#include <ranges>
 #include <set>
 #include <stop_token>
 #include <typeindex>
@@ -55,20 +56,13 @@ template <typename Container, typename Value> bool ctn(Container& container, con
 
 template <typename Container = std::string, typename Value> bool ctn(std::string& container, const Value& value)
 {
-    return container.find(value) != std::string::npos;
+    return container.contains(value);
 }
 
 template <typename Container, typename Value, typename Comparator>
 bool ctn(Container& container, Value value, Comparator cmp)
 {
-    for (auto x : container)
-    {
-        if (cmp(value, x))
-        {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(container, [&](auto x) { return cmp(value, x); });
 }
 
 template <typename Container, typename Predicate> bool ctn_pred(Container& container, Predicate pred)
@@ -92,65 +86,44 @@ auto execute_if(Container& container, Predicate predicate, Callback callback)
     }
 }
 
+template <typename Container, typename Predicate> void erase_if(Container& container, Predicate predicate)
+{
+    // Only the first match is removed.
+    if (auto match = std::find_if(container.begin(), container.end(), std::ref(predicate)); match != container.end())
+    {
+        container.erase(match);
+    }
+}
+
 template <typename Container, typename Value, typename Comparator>
 void erase(Container& container, Value value, Comparator cmp)
 {
-    for (auto it = container.begin(); it != container.end(); it++)
-    {
-        if (cmp(value, *it))
-        {
-            container.erase(it);
-            break;
-        }
-    }
+    vstd::erase_if(container, [&](auto&& x) { return cmp(value, std::forward<decltype(x)>(x)); });
 }
 
-template <typename Container, typename Predicate> void erase_if(Container& container, Predicate predicate)
+namespace detail
 {
-    for (auto it = container.begin(); it != container.end(); it++)
+// Preserve constness and return nullptr for any invalid index.
+template <typename Container>
+auto element_at(Container& container, int index) -> decltype(std::addressof(*container.begin()))
+{
+    if (index < 0)
     {
-        if (predicate(*it))
-        {
-            container.erase(it);
-            break;
-        }
+        return nullptr;
     }
+    auto it = std::ranges::next(container.begin(), index, container.end());
+    return it == container.end() ? nullptr : std::addressof(*it);
 }
+} // namespace detail
 
-// Returns pointer to the element at index, or nullptr when index is invalid/out of bounds.
 template <typename Container> auto get(Container& container, int index) -> typename Container::value_type*
 {
-    if (index < 0)
-    {
-        return nullptr;
-    }
-    int current = 0;
-    for (auto it = container.begin(); it != container.end(); ++it, ++current)
-    {
-        if (current == index)
-        {
-            return &(*it);
-        }
-    }
-    return nullptr;
+    return detail::element_at(container, index);
 }
 
-// Returns const pointer to the element at index, or nullptr when index is invalid/out of bounds.
 template <typename Container> auto get(const Container& container, int index) -> const typename Container::value_type*
 {
-    if (index < 0)
-    {
-        return nullptr;
-    }
-    int current = 0;
-    for (auto it = container.begin(); it != container.end(); ++it, ++current)
-    {
-        if (current == index)
-        {
-            return &(*it);
-        }
-    }
-    return nullptr;
+    return detail::element_at(container, index);
 }
 
 template <typename T, typename U> bool castable(std::shared_ptr<U> ptr)
@@ -249,10 +222,7 @@ template <typename T, typename Queue = std::queue<T>> class blocking_queue
     bool pop(T& value, std::stop_token stop_token = {})
     {
         std::unique_lock<std::recursive_mutex> lock(d_mutex);
-        std::stop_callback on_stop(stop_token, [this]() { d_condition.notify_all(); });
-
-        d_condition.wait(lock, [this, &stop_token]()
-                         { return !d_queue.empty() || d_shutdown || stop_token.stop_requested(); });
+        d_condition.wait(lock, stop_token, [this] { return !d_queue.empty() || d_shutdown; });
 
         if (d_queue.empty())
         {
@@ -297,12 +267,7 @@ template <typename T = void> double rand()
 // Returns a uniform integer in the inclusive interval between the two int-representable bounds.
 template <typename T, typename U> int rand(T min, U max)
 {
-    int lower = static_cast<int>(min);
-    int upper = static_cast<int>(max);
-    if (lower > upper)
-    {
-        std::swap(lower, upper);
-    }
+    auto [lower, upper] = std::minmax({static_cast<int>(min), static_cast<int>(max)});
     return std::uniform_int_distribution<int>(lower, upper)(rng());
 };
 
@@ -329,17 +294,8 @@ template <typename Ctn> auto random_components(int value, Ctn possibleComponents
     while (value > 0)
     {
         std::set<int> possible_values;
-        for (const auto& it : possibleComponents)
-        {
-            if (it <= value)
-            {
-                possible_values.insert(it);
-            }
-        }
-        if (possible_values.empty())
-        {
-            break;
-        }
+        std::ranges::copy_if(possibleComponents, std::inserter(possible_values, possible_values.end()),
+                             [value](const auto& item) { return item <= value; });
         auto random_it = vstd::random_element(possible_values);
         if (random_it == possible_values.end())
         {
@@ -398,21 +354,11 @@ template <typename T> static double percent(T object, double percent)
     return object * (percent / 100.0);
 }
 
-template <typename R, typename T, typename F>
-R with(T t, F f, typename vstd::enable_if<std::is_void<R>::value>::type* = 0)
+template <typename R, typename T, typename F> R with(T t, F f, void* = nullptr)
 {
     if (t)
     {
-        f(t);
-    }
-};
-
-template <typename R, typename T, typename F>
-R with(T t, F f, typename vstd::disable_if<std::is_void<R>::value>::type* = 0)
-{
-    if (t)
-    {
-        return f(t);
+        return std::invoke_r<R>(f, t);
     }
     return R();
 }
@@ -435,13 +381,6 @@ template <typename T, typename... Args> std::set<T> set(T arg, Args... args)
     return ret;
 }
 
-template <typename T> std::set<T> set(T arg)
-{
-    std::set<T> ret;
-    ret.insert(arg);
-    return ret;
-}
-
 template <typename T, typename... Args> std::list<T> as_list(T arg, Args... args)
 {
     std::list<T> ret;
@@ -450,34 +389,21 @@ template <typename T, typename... Args> std::list<T> as_list(T arg, Args... args
     return ret;
 }
 
-template <typename T> std::list<T> as_list(T arg)
-{
-    std::list<T> ret;
-    ret.push_back(arg);
-    return ret;
-}
-
 template <typename T, typename U, typename V = typename T::key_type> auto set_difference(T& first, U& last)
 {
-    std::set<V> to_add;
-    std::set<V> to_remove;
-
-    for (const auto& elem : last)
+    auto missing = [](auto& source, auto& other)
     {
-        if (!vstd::ctn(first, elem))
+        std::set<V> result;
+        for (const auto& elem : source)
         {
-            to_add.insert(elem);
+            if (!vstd::ctn(other, elem))
+            {
+                result.insert(elem);
+            }
         }
-    }
-    for (const auto& elem : first)
-    {
-        if (!vstd::ctn(last, elem))
-        {
-            to_remove.insert(elem);
-        }
-    }
-
-    return std::make_pair(std::move(to_add), std::move(to_remove));
+        return result;
+    };
+    return std::pair{missing(last, first), missing(first, last)};
 }
 
 template <typename T = void> auto square_ctn(auto w, auto h, auto x, auto y)

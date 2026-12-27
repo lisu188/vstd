@@ -81,8 +81,9 @@ These are not imposed on the core `vstd::headers` target.
 ### Type system, traits, and generic conversion
 
 - **`vtraits.h`**  
-  Type traits and function-introspection helpers (`enable_if`/`disable_if` aliases,
-  callable signature utilities, container/range/type checks).
+  Callable signature utilities and concept-backed traits. The legacy range
+  trait looks for a value type and excludes strings. The container trait also
+  requires single-argument insertion, so a vector qualifies only as a range.
 
 - **`vtuple.h`**  
   Lightweight tuple metaprogramming helpers (`tuple_element`, `tuple_size`) for
@@ -166,7 +167,9 @@ These are not imposed on the core `vstd::headers` target.
 
 - **`vutil.h`**  
   General-purpose utilities and small containers/helpers (timing, synchronization,
-  queues/collections, random helpers, allocator-oriented conveniences).
+  queues/collections, random helpers, allocator-oriented conveniences). Both
+  `erase` and `erase_if` remove only the first matching element. A stopped
+  `blocking_queue::pop` still delivers an element if one is available.
 
 - **`vcache.h`**  
   TTL-style cache templates providing key/value memoization with refresh callbacks or
