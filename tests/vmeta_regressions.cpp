@@ -2,6 +2,7 @@
 #include <atomic>
 #include <concepts>
 #include <iostream>
+#include <map>
 #include <string>
 #include <thread>
 
@@ -417,6 +418,62 @@ void references()
     throws<std::bad_any_cast>([&] { vstd::any_cast<const long&>(owned); });
 }
 
+// A custom descriptor that implements only the vector-based invocation interface.
+class vector_method final : public vstd::method
+{
+  public:
+    std::string name() const override
+    {
+        return "external_method_with_a_long_name";
+    }
+    vstd::method_signature signature() const override
+    {
+        return vstd::method_signature::from<int>(name());
+    }
+    std::any invoke(const std::vector<std::any>& args) const override
+    {
+        return std::any_cast<std::shared_ptr<Subject>>(args.at(0))->number + std::any_cast<int>(args.at(1));
+    }
+    std::type_index object_type() const override
+    {
+        return typeid(Subject);
+    }
+    std::type_index return_type() const override
+    {
+        return typeid(int);
+    }
+    std::vector<std::type_index> argument_types() const override
+    {
+        return {typeid(int)};
+    }
+};
+
+void named_dispatch()
+{
+    auto object = std::make_shared<Subject>();
+    object->number = 7;
+    auto custom = std::make_shared<vector_method>();
+    vstd::meta metadata("External", nullptr, custom);
+    const auto name = custom->name();
+    const auto signature = custom->signature();
+    CHECK(metadata.find_method(signature, object) == custom);
+    CHECK(metadata.find_method<Subject, int>(name, object) == custom);
+    CHECK(!metadata.has_method<Subject, std::string>(name, object));
+    CHECK(metadata.invoke_method<int>(name, object, 19) == 26);
+
+    metadata.set_method<Subject, int, int>(name, object, [](Subject* self, int value) { return self->number - value; });
+    CHECK(metadata.find_method(signature, object) != custom);
+    CHECK(metadata.invoke_method<int>(name, object, 3) == 4);
+    metadata.set_method<Subject, int, const CountedValue&>("length", object, [](Subject*, const CountedValue& value)
+                                                           { return static_cast<int>(value.text.size()); });
+    CountedValue::copies = 0;
+    CHECK(metadata.invoke_method<int>("length", object, CountedValue{}) == 256);
+    CHECK(CountedValue::copies == 0);
+    const CountedValue original;
+    CHECK(metadata.invoke_method<int>("length", object, std::cref(original)) == 256);
+    CHECK(CountedValue::copies == 0);
+}
+
 void ownership()
 {
     vstd::register_any_type<CountedValue, CountedValue>();
@@ -747,11 +804,228 @@ void metadata_reassignment()
     CHECK(copied.properties(object));
 }
 
+struct Slot
+{
+    using Ptr = std::shared_ptr<Derived>;
+    using Set = std::set<Ptr>;
+    using Map = std::map<std::string, Ptr>;
+    V_META(Slot, vstd::meta::empty, V_PROPERTY(Slot, Ptr, item, getItem, setItem),
+           V_PROPERTY(Slot, Set, items, getItems, setItems), V_PROPERTY(Slot, Map, indexed, getIndexed, setIndexed))
+  public:
+    Ptr item;
+    Set items;
+    Map indexed;
+    unsigned writes = 0;
+    Ptr getItem() const
+    {
+        return item;
+    }
+    Set getItems() const
+    {
+        return items;
+    }
+    Map getIndexed() const
+    {
+        return indexed;
+    }
+    void setItem(Ptr value)
+    {
+        ++writes;
+        item = std::move(value);
+    }
+    void setItems(Set value)
+    {
+        ++writes;
+        items = std::move(value);
+    }
+    void setIndexed(Map value)
+    {
+        ++writes;
+        indexed = std::move(value);
+    }
+};
+
+void checked_conversions()
+{
+    using Object = std::shared_ptr<Base>;
+    using Set = std::set<Object>;
+    using Map = std::map<std::string, Object>;
+    Derived::static_meta();
+    vstd::register_any_type<Slot::Ptr, Object>();
+    vstd::register_any_type<Slot::Set, Set>();
+    vstd::register_any_type<Slot::Map, Map>();
+    const auto slot = std::make_shared<Slot>();
+    const auto metadata = slot->meta();
+    const auto good = std::make_shared<Derived>();
+    const Object other = std::make_shared<Middle>();
+    metadata->set_property("item", slot, Object(good));
+    metadata->set_property("items", slot, Set{good, nullptr});
+    metadata->set_property("indexed", slot, Map{{"a", good}, {"b", nullptr}});
+    CHECK(slot->writes == 3);
+    throws<std::bad_any_cast>([&] { metadata->set_property("item", slot, other); });
+    throws<std::bad_any_cast>([&]
+                              { metadata->set_property("items", slot, Set{good, other, std::make_shared<Base>()}); });
+    throws<std::bad_any_cast>([&] { metadata->set_property("indexed", slot, Map{{"a", good}, {"b", other}}); });
+    CHECK(slot->writes == 3);
+    CHECK(slot->item == good);
+    CHECK(slot->items == Slot::Set{good, nullptr});
+    CHECK(slot->indexed == Slot::Map{{"a", good}, {"b", nullptr}});
+    metadata->set_property("item", slot, Object{});
+    CHECK(slot->writes == 4 && !slot->item);
+    CHECK(!vstd::cast<Derived>(other));
+}
+
+struct Leaf : Derived
+{
+    V_META(Leaf, Derived, V_METHOD(Leaf, read, int))
+  public:
+    int read() const
+    {
+        return 73;
+    }
+};
+struct Extra : Leaf
+{
+    V_META(Extra, Leaf)
+};
+struct DuplicateBase : Base
+{
+    V_META_NAMED(DuplicateBase, Base, "Base")
+};
+
+void inherited_conversions()
+{
+    using Object = std::shared_ptr<Base>;
+    using Target = std::shared_ptr<Leaf>;
+    const Object object = std::make_shared<Leaf>();
+    const auto metadata = object->meta();
+    CHECK(metadata->invoke_method<int>("read", object) == 73);
+    const auto snapshot = vstd::meta::index();
+    CHECK(!vstd::meta::find_type("Extra"));
+    const auto extra = Extra::static_meta();
+    CHECK(vstd::meta::find_type("Extra") == extra);
+    CHECK(!snapshot->contains("Extra"));
+    vstd::register_any_type<std::shared_ptr<Extra>, Object>();
+    CHECK(vstd::any_cast<Target>(std::any(object)) == object);
+    CHECK(metadata->invoke_method<int>("read", object) == 73);
+    const Object more_derived = std::make_shared<Extra>();
+    CHECK(vstd::any_cast<Target>(std::any(more_derived)) == more_derived);
+    CHECK(vstd::any_cast<Target>(std::any(object)) == object);
+    CHECK(!vstd::any_cast<Target>(std::any(Object{})));
+    throws<std::bad_any_cast>([] { vstd::any_cast<Target>(std::any(std::make_shared<Base>())); });
+    vstd::register_any_type<Target, Object>();
+    CHECK(metadata->invoke_method<int>("read", object) == 73);
+}
+
+void rejected_registration()
+{
+    using Object = std::shared_ptr<Base>;
+    using Rejected = std::shared_ptr<DuplicateBase>;
+    const auto base = Base::static_meta();
+    const auto candidate = std::make_shared<DuplicateBase>();
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        throws<std::invalid_argument>([] { DuplicateBase::static_meta(); });
+        CHECK(vstd::meta::find_type("Base") == base);
+        throws<std::bad_any_cast>([&] { vstd::any_cast<Object>(std::any(candidate)); });
+        throws<std::bad_any_cast>([&] { vstd::any_cast<Rejected>(std::any(Object(candidate))); });
+    }
+}
+
+struct MoveSink
+{
+    V_META(MoveSink, vstd::meta::empty, V_PROPERTY(MoveSink, std::string, label, getLabel, setLabel))
+  public:
+    std::string label;
+    const std::string& getLabel() const
+    {
+        return label;
+    }
+    void setLabel(std::string&& text)
+    {
+        label = std::move(text);
+    }
+};
+
+struct Immutable
+{
+    const int id;
+};
+
+void property_values()
+{
+    const auto receiver = std::make_shared<MoveSink>();
+    const auto meta = receiver->meta();
+    const std::string text = "value";
+    meta->set_property("label", receiver, text);
+    CHECK(receiver->label == text);
+    meta->set_property("label", receiver, std::string("moved"));
+    CHECK(receiver->label == "moved");
+    const Immutable first{11};
+    meta->set_dynamic_property("key", receiver, first);
+    auto copy = std::make_shared<MoveSink>(*receiver);
+    meta->set_dynamic_property("key", receiver, Immutable{22});
+    CHECK(meta->get_property<MoveSink, Immutable>("key", receiver).id == 22);
+    CHECK(meta->get_property<MoveSink, Immutable>("key", copy).id == 11);
+    meta->set_property("key", receiver, first);
+    CHECK(meta->get_property<MoveSink, Immutable>("key", receiver).id == 11);
+}
+
+void dynamic_receivers()
+{
+    auto a = std::make_shared<Derived>();
+    auto b = std::make_shared<Derived>();
+    std::shared_ptr<Base> base = b;
+    auto metadata = a->meta();
+    metadata->set_dynamic_property("hp", a, 11);
+    metadata->set_dynamic_property("hp", base, 22);
+    auto hp = metadata->find_property("hp", a);
+    CHECK(vstd::meta::find_dynamic_property("hp", a) == hp);
+    CHECK(vstd::meta::find_dynamic_property("hp", b) == metadata->find_property("hp", base));
+    CHECK(std::any_cast<int>(hp->get(base)) == 22);
+    hp->set(b, 44);
+    CHECK(metadata->get_property<Derived, int>("hp", a) == 11);
+    CHECK(metadata->get_property<Base, int>("hp", base) == 44);
+    const std::any update = 55;
+    hp->set(base, update);
+    CHECK(std::any_cast<int>(hp->get(b)) == 55);
+    std::shared_ptr<Derived> null;
+    throws<std::invalid_argument>([&] { hp->get(null); });
+    throws<std::invalid_argument>([&] { hp->set(null, update); });
+    throws<std::invalid_argument>([&] { hp->set(null, 99); });
+    auto missing = std::make_shared<Derived>();
+    throws<std::out_of_range>([&] { hp->get(missing); });
+    throws<std::out_of_range>([&] { hp->set(missing, 99); });
+    CHECK(!metadata->has_property("hp", missing));
+    metadata->set_dynamic_property("hp", missing, std::string("different"));
+    throws<std::invalid_argument>([&] { hp->set(missing, 99); });
+    throws<std::invalid_argument>([&] { hp->get(missing); });
+    CHECK(metadata->get_property<Derived, std::string>("hp", missing) == "different");
+    CHECK(std::any_cast<int>(hp->get(a)) == 11);
+    a.reset();
+    CHECK(std::any_cast<int>(hp->get(base)) == 55);
+    auto copied = std::make_shared<Derived>(*b);
+    hp->set(copied, 66);
+    auto moved = std::make_shared<Derived>(std::move(*copied));
+    CHECK(std::any_cast<int>(hp->get(moved)) == 66);
+    CHECK(std::any_cast<int>(hp->get(base)) == 55);
+    auto empty = std::make_shared<Derived>();
+    *moved = *empty;
+    CHECK(!metadata->has_property("hp", moved));
+    throws<std::out_of_range>([&] { hp->set(moved, 99); });
+}
+
 void dynamic_state()
 {
     auto original = std::make_shared<Subject>();
     auto meta = original->meta();
+    CHECK(meta->find_property("number", original));
+    CHECK(!vstd::meta::find_dynamic_property("number", original));
+    CHECK(!vstd::meta::find_dynamic_property("health", original));
     meta->set_dynamic_property("health", original, 100);
+    const auto health = vstd::meta::find_dynamic_property("health", original);
+    CHECK(health && health->value_type() == typeid(int));
+    CHECK(!vstd::meta::find_dynamic_property("number", original));
     meta->set_method<Subject, int>("counter", original, [count = 0](Subject*) mutable { return ++count; });
     CHECK(meta->invoke_method<int>("counter", original) == 1);
     auto copy = std::make_shared<Subject>(*original);
@@ -780,6 +1054,11 @@ void dynamic_state()
     CHECK(!meta->has_property("failed_move", original));
     meta->set_dynamic_property("failed", original, input);
     CHECK(meta->get_property<Subject, Throwing>("failed", original).value == 7);
+    input.value = 12;
+    Throwing::fail = true;
+    throws<std::runtime_error>([&] { meta->set_dynamic_property("failed", original, input); });
+    Throwing::fail = false;
+    CHECK(meta->get_property<Subject, Throwing>("failed", original).value == 7);
 }
 
 void objects()
@@ -797,6 +1076,7 @@ void objects()
     auto meta = Subject::static_meta();
     throws<std::invalid_argument>([&] { meta->invoke_method<void>("mark", null); });
     throws<std::invalid_argument>([&] { meta->has_property("number", null); });
+    throws<std::invalid_argument>([&] { vstd::meta::find_dynamic_property("number", null); });
     throws<std::invalid_argument>([&] { meta->get_property<Subject, int>("number", null); });
     throws<std::invalid_argument>([&] { meta->set_property("number", null, 1); });
     throws<std::invalid_argument>([&] { meta->set_dynamic_property("number", null, 1); });
@@ -869,10 +1149,16 @@ int main()
         concurrent(std::make_index_sequence<8>());
         values();
         references();
+        named_dispatch();
         ownership();
         registration(std::make_index_sequence<32>());
         enumeration();
         metadata_reassignment();
+        inherited_conversions();
+        rejected_registration();
+        checked_conversions();
+        property_values();
+        dynamic_receivers();
         dynamic_state();
         objects();
         type_hierarchy();
