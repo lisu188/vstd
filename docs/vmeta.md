@@ -32,6 +32,8 @@ Conversion registration and metadata name-index access are synchronized. Use `me
 
 Each reflected hierarchy has one storage owner at its root. The first dynamic property or method allocates the maps. Access through a base or derived pointer sees the same dynamic state. Copying a reflected object copies its dynamic values and clones its dynamic method descriptors, including mutable lambda state. Captures and values that themselves contain shared pointers retain their normal C++ sharing semantics. Custom dynamic methods must implement `clone()` to opt into copying.
 
+Use `meta::find_dynamic_property(name, object)` to check for a stored field. It returns an empty pointer for missing or solely class-declared properties, without evaluating getters or allocating dynamic storage. Ordinary `find_property` also searches the class hierarchy.
+
 Property descriptors use the object supplied to `get` or `set`. A cached dynamic descriptor can be reused with a compatible receiver that has the same property name and value type. Missing properties throw `std::out_of_range` and mismatched property types throw `std::invalid_argument`. Descriptors do not retain the original object or its value.
 
 Dynamic values are constructed before publication and replaced by swapping owned values. A copy-constructible value with a deleted assignment operator is valid. Failed construction preserves an existing value and leaves a new property absent. Arbitrary user setters supply their own exception guarantees.

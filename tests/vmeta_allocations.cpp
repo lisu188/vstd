@@ -85,6 +85,18 @@ int main()
     const auto lookup_total = allocations.load() - lookup_before;
     std::cout << "single metadata lookups: " << lookup_total << " allocations / 1000 calls\n";
 
+    const std::string field_name = "value";
+    const auto dynamic_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (vstd::meta::find_dynamic_property(field_name, object))
+        {
+            return 1;
+        }
+    }
+    const auto dynamic_total = allocations.load() - dynamic_before;
+    std::cout << "dynamic field checks on a static object: " << dynamic_total << " allocations / 1000 calls\n";
+
     // Account for standard libraries where std::any stores a shared_ptr on the heap.
     const std::string method_name = "add";
     const auto payload_before = allocations.load();
@@ -156,8 +168,8 @@ int main()
               << " allocations / 1000 pairs\n";
     // Some standard libraries allocate for each shared_ptr stored in std::any.
     // Reusing a path must cost no more than transporting the same two payloads separately.
-    return compact && total == 0 && lookup_total == 0 && named_total <= payload_total && enumeration_total == 0 &&
-                   visited == 4000 && composed_total <= direct_total
+    return compact && total == 0 && lookup_total == 0 && dynamic_total == 0 && named_total <= payload_total &&
+                   enumeration_total == 0 && visited == 4000 && composed_total <= direct_total
                ? 0
                : 1;
 }

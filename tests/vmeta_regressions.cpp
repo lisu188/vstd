@@ -980,6 +980,8 @@ void dynamic_receivers()
     metadata->set_dynamic_property("hp", a, 11);
     metadata->set_dynamic_property("hp", base, 22);
     auto hp = metadata->find_property("hp", a);
+    CHECK(vstd::meta::find_dynamic_property("hp", a) == hp);
+    CHECK(vstd::meta::find_dynamic_property("hp", b) == metadata->find_property("hp", base));
     CHECK(std::any_cast<int>(hp->get(base)) == 22);
     hp->set(b, 44);
     CHECK(metadata->get_property<Derived, int>("hp", a) == 11);
@@ -1017,7 +1019,13 @@ void dynamic_state()
 {
     auto original = std::make_shared<Subject>();
     auto meta = original->meta();
+    CHECK(meta->find_property("number", original));
+    CHECK(!vstd::meta::find_dynamic_property("number", original));
+    CHECK(!vstd::meta::find_dynamic_property("health", original));
     meta->set_dynamic_property("health", original, 100);
+    const auto health = vstd::meta::find_dynamic_property("health", original);
+    CHECK(health && health->value_type() == typeid(int));
+    CHECK(!vstd::meta::find_dynamic_property("number", original));
     meta->set_method<Subject, int>("counter", original, [count = 0](Subject*) mutable { return ++count; });
     CHECK(meta->invoke_method<int>("counter", original) == 1);
     auto copy = std::make_shared<Subject>(*original);
@@ -1068,6 +1076,7 @@ void objects()
     auto meta = Subject::static_meta();
     throws<std::invalid_argument>([&] { meta->invoke_method<void>("mark", null); });
     throws<std::invalid_argument>([&] { meta->has_property("number", null); });
+    throws<std::invalid_argument>([&] { vstd::meta::find_dynamic_property("number", null); });
     throws<std::invalid_argument>([&] { meta->get_property<Subject, int>("number", null); });
     throws<std::invalid_argument>([&] { meta->set_property("number", null, 1); });
     throws<std::invalid_argument>([&] { meta->set_dynamic_property("number", null, 1); });

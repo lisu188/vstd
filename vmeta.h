@@ -801,7 +801,8 @@ class meta
         return name() == clas || (_super && _super->inherits(clas));
     }
     template <typename ObjectType>
-    std::shared_ptr<property> find_property(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
+    static std::shared_ptr<property> find_dynamic_property(const std::string& name,
+                                                           const std::shared_ptr<ObjectType>& ob)
     {
         validate_object(ob);
         if (const auto* data = owner(*ob).get())
@@ -810,6 +811,15 @@ class meta
             {
                 return prop->second.descriptor;
             }
+        }
+        return nullptr;
+    }
+    template <typename ObjectType>
+    std::shared_ptr<property> find_property(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
+    {
+        if (auto prop = find_dynamic_property(name, ob))
+        {
+            return prop;
         }
         return _find_static(&meta::_props, name);
     }
