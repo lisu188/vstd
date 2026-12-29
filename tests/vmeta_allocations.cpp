@@ -45,8 +45,19 @@ struct InheritedAllocationSubject : AllocationSubject
 {
     V_META(InheritedAllocationSubject, AllocationSubject)
 };
+struct LeafSubject : InheritedAllocationSubject
+{
+    V_META(LeafSubject, InheritedAllocationSubject)
+};
 int main()
 {
+    const auto construction_before = allocations.load();
+    LeafSubject empty;
+    const auto construction_total = allocations.load() - construction_before;
+    std::cout << "static-only subject sizes: " << sizeof(AllocationSubject) << "/" << sizeof(InheritedAllocationSubject)
+              << "/" << sizeof(LeafSubject) << ", construction allocations: " << construction_total << '\n';
+    const bool compact = sizeof(LeafSubject) == sizeof(AllocationSubject) && construction_total == 0;
+    (void)empty;
     auto object = std::make_shared<AllocationSubject>();
     auto method = object->meta()->find_method<AllocationSubject, int>("add", object);
     std::vector<std::any> arguments{object, 41};
@@ -75,5 +86,38 @@ int main()
     }
     const auto enumeration_total = allocations.load() - enumeration_before;
     std::cout << "inherited static metadata enumeration: " << enumeration_total << " allocations / 2000 enumerations\n";
-    return total == 0 && enumeration_total == 0 && visited == 4000 ? 0 : 1;
+    auto leaf = std::make_shared<LeafSubject>();
+    leaf->meta();
+    using Root = std::shared_ptr<AllocationSubject>;
+    using Child = std::shared_ptr<InheritedAllocationSubject>;
+    using Leaf = std::shared_ptr<LeafSubject>;
+    const std::any root = Root(leaf);
+    const std::any child = Child(leaf);
+    if (vstd::any_cast<Leaf>(root) != leaf)
+    {
+        return 1;
+    }
+    const auto direct_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (vstd::any_cast<Child>(root) != leaf || vstd::any_cast<Leaf>(child) != leaf)
+        {
+            return 1;
+        }
+    }
+    const auto direct_total = allocations.load() - direct_before;
+    const auto composed_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (vstd::any_cast<Leaf>(root) != leaf)
+        {
+            return 1;
+        }
+    }
+    const auto composed_total = allocations.load() - composed_before;
+    std::cout << "two direct conversions vs one cached composed conversion: " << direct_total << "/" << composed_total
+              << " allocations / 1000 pairs\n";
+    // Some standard libraries allocate for each shared_ptr stored in std::any.
+    // Reusing a path must cost no more than transporting the same two payloads separately.
+    return compact && total == 0 && enumeration_total == 0 && visited == 4000 && composed_total <= direct_total ? 0 : 1;
 }

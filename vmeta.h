@@ -37,7 +37,7 @@
 #define V_STRING(X) #X
 namespace vstd
 {
-inline constexpr int meta_api_version = 2;
+inline constexpr int meta_api_version = 3;
 namespace detail
 {
 template <typename T> using meta_value_t = std::remove_cvref_t<std::unwrap_reference_t<std::remove_cvref_t<T>>>;
@@ -106,6 +106,69 @@ using property_map = std::unordered_map<std::string, std::shared_ptr<property>>;
 using method_map = std::unordered_map<method_signature, std::shared_ptr<method>, method_signature_hash>;
 namespace detail
 {
+struct dynamic_value
+{
+    std::shared_ptr<property> descriptor;
+    std::any value;
+};
+
+struct dynamic_data
+{
+    std::unordered_map<std::string, dynamic_value> properties;
+    method_map methods;
+
+    dynamic_data() = default;
+    dynamic_data(const dynamic_data& other) : properties(other.properties)
+    {
+        for (const auto& [key, function] : other.methods)
+        {
+            methods.emplace(key, function->clone());
+        }
+    }
+};
+
+class dynamic_owner
+{
+    std::unique_ptr<dynamic_data> _data;
+
+  public:
+    dynamic_owner() = default;
+    dynamic_owner(const dynamic_owner& other)
+        : _data(other._data ? std::make_unique<dynamic_data>(*other._data) : nullptr)
+    {
+    }
+    dynamic_owner(dynamic_owner&&) noexcept = default;
+    dynamic_owner& operator=(dynamic_owner&&) noexcept = default;
+    dynamic_owner& operator=(const dynamic_owner& other)
+    {
+        if (this != &other)
+        {
+            *this = dynamic_owner(other);
+        }
+        return *this;
+    }
+    const dynamic_data* get() const noexcept
+    {
+        return _data.get();
+    }
+    dynamic_data* get() noexcept
+    {
+        return _data.get();
+    }
+    dynamic_data& ensure()
+    {
+        if (!_data)
+        {
+            _data = std::make_unique<dynamic_data>();
+        }
+        return *_data;
+    }
+};
+
+template <typename Class> struct inherited_storage
+{
+};
+
 template <typename Map> class meta_snapshot
 {
     std::shared_ptr<const Map> _cached;
@@ -113,35 +176,25 @@ template <typename Map> class meta_snapshot
 
   public:
     explicit meta_snapshot(std::shared_ptr<const Map> cached) : _cached(std::move(cached)) {}
-    meta_snapshot(const Map& dynamic, const Map& cached) : _owned(std::in_place, dynamic)
+    template <typename DynamicMap> meta_snapshot(const DynamicMap& dynamic, const Map& cached) : _owned(std::in_place)
     {
+        for (const auto& [key, entry] : dynamic)
+        {
+            if constexpr (std::same_as<typename DynamicMap::mapped_type, dynamic_value>)
+            {
+                _owned->emplace(key, entry.descriptor);
+            }
+            else
+            {
+                _owned->emplace(key, entry);
+            }
+        }
         _owned->insert(cached.begin(), cached.end());
     }
     const Map& values() const
     {
         return _cached ? *_cached : *_owned;
     }
-};
-
-template <typename Map> class dynamic_map : public Map
-{
-  public:
-    dynamic_map() = default;
-    dynamic_map(const dynamic_map& other)
-    {
-        for (const auto& [key, value] : other)
-        {
-            this->emplace(key, value->clone());
-        }
-    }
-    dynamic_map(dynamic_map&&) noexcept = default;
-    dynamic_map& operator=(const dynamic_map& other)
-    {
-        dynamic_map copy(other);
-        this->swap(copy);
-        return *this;
-    }
-    dynamic_map& operator=(dynamic_map&&) noexcept = default;
 };
 
 template <typename T> class meta_argument
@@ -373,12 +426,22 @@ template <typename ObjectType, typename PropertyType>
 class dynamic_property_impl : public property
 {
     std::string _name;
-    PropertyType _value{};
+
+    std::any& value_for(const std::shared_ptr<ObjectType>& receiver) const;
+
+    template <typename Value> void replace(const std::any& object, Value&& value)
+    {
+        auto receiver = vstd::any_cast<std::shared_ptr<ObjectType>>(object);
+        if (!receiver)
+        {
+            throw std::invalid_argument("vstd::meta: property object argument is null");
+        }
+        std::any replacement = vstd::any_cast<PropertyType>(std::forward<Value>(value));
+        value_for(receiver).swap(replacement);
+    }
 
   public:
     explicit dynamic_property_impl(std::string name) : _name(std::move(name)) {}
-    dynamic_property_impl(std::string name, const PropertyType& value) : _name(std::move(name)), _value(value) {}
-    dynamic_property_impl(std::string name, PropertyType&& value) : _name(std::move(name)), _value(std::move(value)) {}
     std::shared_ptr<property> clone() const override
     {
         return std::make_shared<dynamic_property_impl>(*this);
@@ -387,17 +450,17 @@ class dynamic_property_impl : public property
     {
         return _name;
     }
-    std::any get(const std::any&) const override
+    std::any get(const std::any& object) const override
     {
-        return std::any(_value);
+        return value_for(vstd::any_cast<std::shared_ptr<ObjectType>>(object));
     }
-    void set(const std::any&, const std::any& value) override
+    void set(const std::any& object, const std::any& value) override
     {
-        _value = vstd::any_cast<PropertyType>(value);
+        replace(object, value);
     }
-    void set(const std::any&, std::any&& value) override
+    void set(const std::any& object, std::any&& value) override
     {
-        _value = vstd::any_cast<PropertyType>(std::move(value));
+        replace(object, std::move(value));
     }
     std::type_index object_type() const override
     {
@@ -426,19 +489,48 @@ class meta
         std::lock_guard lock(index_mutex());
         return std::make_shared<const index_type>(mutable_index());
     }
+    static std::shared_ptr<meta> find_type(const std::string& name)
+    {
+        std::lock_guard lock(index_mutex());
+        const auto& index = mutable_index();
+        const auto it = index.find(name);
+        return it == index.end() ? nullptr : it->second;
+    }
+
     static void register_type(const std::shared_ptr<meta>& value)
+    {
+        register_class<empty, empty>(value);
+    }
+
+    template <typename Derived, typename Super> static void register_class(const std::shared_ptr<meta>& value)
     {
         if (!value)
         {
             throw std::invalid_argument("vstd::meta: cannot register null metadata");
         }
+        // Keep the name private until both conversion edges have been published.
         std::lock_guard lock(index_mutex());
         auto& index = mutable_index();
-        if (auto found = index.find(value->name()); found != index.end() && found->second != value)
+        auto [it, inserted] = index.try_emplace(value->_name, value);
+        if (!inserted && it->second != value)
         {
-            throw std::invalid_argument("vstd::meta: duplicate type name: " + value->name());
+            throw std::invalid_argument("vstd::meta: duplicate type name: " + value->_name);
         }
-        index.emplace(value->name(), value);
+        if constexpr (!std::same_as<Super, empty>)
+        {
+            try
+            {
+                detail::registry().add_base<Derived, Super>();
+            }
+            catch (...)
+            {
+                if (inserted)
+                {
+                    index.erase(it);
+                }
+                throw;
+            }
+        }
     }
 
   private:
@@ -451,6 +543,23 @@ class meta
     {
         static index_type index;
         return index;
+    }
+    template <typename ObjectType, typename PropertyType>
+        requires detail::MetaPropertyValue<PropertyType>
+    friend class detail::dynamic_property_impl;
+
+    template <typename ObjectType> static auto& owner(ObjectType& object)
+    {
+        using Base = typename ObjectType::meta_base_type;
+        if constexpr (std::same_as<Base, empty>)
+        {
+            return object._dynamic_state;
+        }
+        else
+        {
+            using Parent = std::conditional_t<std::is_const_v<ObjectType>, const Base, Base>;
+            return owner(static_cast<Parent&>(object));
+        }
     }
     template <typename ObjectType> static void validate_object(const std::shared_ptr<ObjectType>& object)
     {
@@ -584,7 +693,7 @@ class meta
         auto meth = std::make_shared<vstd::detail::method_impl<ObjectType, ReturnType, ArgumentTypes...>>(
             name, std::move(function), true);
         validate_object(ob);
-        ob->dynamic_methods()[meth->signature()] = std::move(meth);
+        owner(*ob).ensure().methods[meth->signature()] = std::move(meth);
     }
     template <typename ObjectType, typename... ArgumentTypes>
     static std::vector<std::any> _invoke_args(const std::shared_ptr<ObjectType>& object, const ArgumentTypes&... args)
@@ -595,34 +704,39 @@ class meta
         (result.emplace_back(args), ...);
         return result;
     }
-    template <typename Map>
-    static detail::meta_snapshot<Map> _collect(const std::type_identity_t<Map>& dynamic,
+    template <typename Map, typename DynamicMap>
+    static detail::meta_snapshot<Map> _collect(const detail::dynamic_data* data,
+                                               DynamicMap detail::dynamic_data::* member,
                                                std::shared_ptr<const Map> cached)
     {
-        if (dynamic.empty())
+        if (!data || (data->*member).empty())
         {
             return detail::meta_snapshot<Map>(std::move(cached));
         }
-        return detail::meta_snapshot<Map>(dynamic, *cached);
+        return detail::meta_snapshot<Map>(data->*member, *cached);
     }
     template <typename ObjectType, typename PropertyType, typename ValueType>
     void _set_dynamic_property(const std::string& prop, const std::shared_ptr<ObjectType>& t, ValueType&& p) const
     {
         validate_object(t);
-        auto& dynamic_props = t->dynamic_props();
-        auto prop_it = dynamic_props.find(prop);
-        if (prop_it == dynamic_props.end())
+        std::any replacement(std::forward<ValueType>(p));
+        auto& state = owner(*t);
+        if (auto* data = state.get())
         {
-            auto initialized = std::make_shared<detail::dynamic_property_impl<ObjectType, PropertyType>>(
-                prop, std::forward<ValueType>(p));
-            dynamic_props.emplace(prop, std::move(initialized));
-            return;
+            auto it = data->properties.find(prop);
+            if (it != data->properties.end())
+            {
+                if (it->second.descriptor->value_type() != typeid(PropertyType))
+                {
+                    throw std::invalid_argument("vstd::meta: dynamic property type mismatch: " + prop);
+                }
+                it->second.value.swap(replacement);
+                return;
+            }
         }
-        if (prop_it->second->value_type() != std::type_index(typeid(PropertyType)))
-        {
-            throw std::invalid_argument("vstd::meta: dynamic property type mismatch: " + prop);
-        }
-        prop_it->second->set(t, std::forward<ValueType>(p));
+        detail::dynamic_value initialized{
+            std::make_shared<detail::dynamic_property_impl<ObjectType, PropertyType>>(prop), std::move(replacement)};
+        state.ensure().properties.emplace(prop, std::move(initialized));
     }
 
   public:
@@ -653,9 +767,12 @@ class meta
     std::shared_ptr<property> find_property(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
     {
         validate_object(ob);
-        if (auto prop = ob->dynamic_props().find(name); prop != ob->dynamic_props().end())
+        if (const auto* data = owner(*ob).get())
         {
-            return prop->second;
+            if (auto prop = data->properties.find(name); prop != data->properties.end())
+            {
+                return prop->second.descriptor;
+            }
         }
         return _find_static(&meta::_props, name);
     }
@@ -663,9 +780,12 @@ class meta
     std::shared_ptr<method> find_method(const method_signature& signature, const std::shared_ptr<ObjectType>& ob) const
     {
         validate_object(ob);
-        if (auto meth = ob->dynamic_methods().find(signature); meth != ob->dynamic_methods().end())
+        if (const auto* data = owner(*ob).get())
         {
-            return meth->second;
+            if (auto meth = data->methods.find(signature); meth != data->methods.end())
+            {
+                return meth->second;
+            }
         }
         return _find_static(&meta::_methods, signature);
     }
@@ -738,7 +858,7 @@ class meta
     void for_properties(const std::shared_ptr<ObjectType>& ob, PropertyCallback propertyCallback) const
     {
         validate_object(ob);
-        const auto collected = _collect(ob->dynamic_props(), _static_maps().properties);
+        const auto collected = _collect(owner(*ob).get(), &detail::dynamic_data::properties, _static_maps().properties);
         for (const auto& [name, property] : collected.values())
         {
             if (propertyCallback(property))
@@ -773,7 +893,7 @@ class meta
     void for_methods(const std::shared_ptr<ObjectType>& ob, MethodCallback methodCallback) const
     {
         validate_object(ob);
-        const auto collected = _collect(ob->dynamic_methods(), _static_maps().methods);
+        const auto collected = _collect(owner(*ob).get(), &detail::dynamic_data::methods, _static_maps().methods);
         for (const auto& [signature, method] : collected.values())
         {
             if (methodCallback(method))
@@ -805,39 +925,37 @@ class meta
 };
 namespace detail
 {
-template <typename Derived, typename Super> void register_meta_base_conversion()
+template <typename ObjectType, typename PropertyType>
+    requires MetaPropertyValue<PropertyType>
+std::any& dynamic_property_impl<ObjectType, PropertyType>::value_for(const std::shared_ptr<ObjectType>& receiver) const
 {
-    if constexpr (!std::same_as<Super, vstd::meta::empty>)
+    meta::validate_object(receiver);
+    if (auto* data = meta::owner(*receiver).get())
     {
-        using DerivedPtr = std::shared_ptr<Derived>;
-        using SuperPtr = std::shared_ptr<Super>;
-        vstd::register_any_type<SuperPtr, DerivedPtr>();
-        vstd::register_any_type<DerivedPtr, SuperPtr>();
+        if (auto it = data->properties.find(_name); it != data->properties.end())
+        {
+            if (it->second.descriptor->value_type() != typeid(PropertyType))
+            {
+                throw std::invalid_argument("vstd::meta: dynamic property type mismatch: " + _name);
+            }
+            return it->second.value;
+        }
     }
+    throw std::out_of_range("vstd::meta: dynamic property not found: " + _name);
 }
 } // namespace detail
 } // namespace vstd
+#if defined(_MSC_VER)
+#define VSTD_META_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#define VSTD_META_NO_UNIQUE_ADDRESS [[no_unique_address]]
+#endif
 #define V_META_NAMED(CLASS, SUPER, META_NAME, ...)                                                                     \
   private:                                                                                                             \
     friend class vstd::meta;                                                                                           \
-    vstd::detail::dynamic_map<vstd::property_map> _dynamic_props;                                                      \
-    virtual vstd::property_map& dynamic_props()                                                                        \
-    {                                                                                                                  \
-        return _dynamic_props;                                                                                         \
-    }                                                                                                                  \
-    virtual const vstd::property_map& dynamic_props() const                                                            \
-    {                                                                                                                  \
-        return _dynamic_props;                                                                                         \
-    }                                                                                                                  \
-    vstd::detail::dynamic_map<vstd::method_map> _dynamic_methods;                                                      \
-    virtual vstd::method_map& dynamic_methods()                                                                        \
-    {                                                                                                                  \
-        return _dynamic_methods;                                                                                       \
-    }                                                                                                                  \
-    virtual const vstd::method_map& dynamic_methods() const                                                            \
-    {                                                                                                                  \
-        return _dynamic_methods;                                                                                       \
-    }                                                                                                                  \
+    VSTD_META_NO_UNIQUE_ADDRESS std::conditional_t<                                                                    \
+        std::same_as<SUPER, vstd::meta::empty>, vstd::detail::dynamic_owner, vstd::detail::inherited_storage<CLASS>>   \
+        _dynamic_state;                                                                                                \
                                                                                                                        \
   public:                                                                                                              \
     using meta_type = CLASS;                                                                                           \
@@ -847,8 +965,7 @@ template <typename Derived, typename Super> void register_meta_base_conversion()
         static std::shared_ptr<vstd::meta> _static_meta = []                                                           \
         {                                                                                                              \
             auto result = std::make_shared<vstd::meta>(META_NAME, SUPER::static_meta() __VA_OPT__(, ) __VA_ARGS__);    \
-            vstd::detail::register_meta_base_conversion<CLASS, SUPER>();                                               \
-            vstd::meta::register_type(result);                                                                         \
+            vstd::meta::register_class<CLASS, SUPER>(result);                                                          \
             return result;                                                                                             \
         }();                                                                                                           \
         return _static_meta;                                                                                           \

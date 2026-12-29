@@ -18,13 +18,15 @@
 #pragma once
 
 #include "vcast.h"
+#include <algorithm>
 #include <any>
-#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <ranges>
 #include <shared_mutex>
 #include <typeindex>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,67 +43,229 @@ struct any_key_hash
     }
 };
 
+// An incompatible non-null object must never be treated as an intentional null payload.
+struct incompatible_pointer : std::bad_any_cast
+{
+    const char* what() const noexcept override
+    {
+        return "vstd::any_cast: incompatible object type";
+    }
+};
+
+template <typename T, typename U> T checked_cast(const U& source)
+{
+    if constexpr (is_shared_ptr<T>::value && is_shared_ptr<U>::value)
+    {
+        auto result = vstd::cast<T>(source);
+        if (source && !result)
+        {
+            throw incompatible_pointer();
+        }
+        return result;
+    }
+    else if constexpr (is_pair<T>::value && is_pair<U>::value)
+    {
+        return T(checked_cast<typename T::first_type>(source.first),
+                 checked_cast<typename T::second_type>(source.second));
+    }
+    else if constexpr (is_container<T>::value && std::ranges::range<U>)
+    {
+        auto convert = [](auto& entries)
+        {
+            T result;
+            for (auto&& entry : entries)
+            {
+                result.insert(checked_cast<typename T::value_type>(entry));
+            }
+            return result;
+        };
+        if constexpr (std::ranges::range<const U>)
+        {
+            return convert(source);
+        }
+        else
+        {
+            auto owned = source;
+            return convert(owned);
+        }
+    }
+    else
+    {
+        return vstd::cast<T>(source);
+    }
+}
+
+template <typename T, typename U> std::any convert_any(const std::any& source)
+{
+    return std::any(checked_cast<T>(std::any_cast<const U&>(source)));
+}
+
 class any_registry
 {
   public:
-    using converter = std::function<std::any(const std::any&)>;
+    using converter = std::any (*)(const std::any&);
 
   private:
     using key_type = std::pair<std::type_index, std::type_index>;
-    std::unordered_map<key_type, converter, any_key_hash> _converters;
+    struct step
+    {
+        std::type_index type;
+        converter convert;
+    };
+    using path_type = std::vector<step>;
+    using path_ptr = std::shared_ptr<const path_type>;
+    std::unordered_map<std::type_index, std::unordered_map<std::type_index, converter>> _edges;
+    mutable std::unordered_map<key_type, path_ptr, any_key_hash> _paths;
     mutable std::shared_mutex _mutex;
 
-  public:
-    void add(std::type_index target, std::type_index source, converter function)
+    // The caller holds the registry lock. Store one predecessor per type, not a path per queue entry.
+    path_ptr search(std::type_index target, std::type_index source, const std::vector<std::type_index>& excluded) const
     {
-        std::unique_lock lock(_mutex);
-        _converters.insert_or_assign({target, source}, std::move(function));
-    }
-
-    std::vector<converter> path(std::type_index target, std::type_index source) const
-    {
-        std::shared_lock lock(_mutex);
-        if (auto found = _converters.find({target, source}); found != _converters.end())
-        {
-            return {found->second};
-        }
-        struct step
-        {
-            std::type_index type;
-            std::vector<converter> functions;
-        };
-        std::vector<step> queue{{source, {}}};
-        std::unordered_set<std::type_index> visited{source};
+        std::vector<std::type_index> queue{source};
+        std::unordered_map<std::type_index, step> previous;
         for (std::size_t i = 0; i < queue.size(); ++i)
         {
             const auto current = queue[i];
-            for (const auto& [key, function] : _converters)
+            const auto edges = _edges.find(current);
+            if (edges == _edges.end())
             {
-                if (key.second != current.type || !visited.insert(key.first).second)
+                continue;
+            }
+            for (const auto& [next, function] : edges->second)
+            {
+                if (next == source || std::find(excluded.begin(), excluded.end(), next) != excluded.end() ||
+                    !previous.emplace(next, step{current, function}).second)
                 {
                     continue;
                 }
-                auto functions = current.functions;
-                functions.push_back(function);
-                if (key.first == target)
+                if (next == target)
                 {
-                    return functions;
+                    auto result = std::make_shared<path_type>();
+                    for (auto type = target; type != source;)
+                    {
+                        const auto& edge = previous.at(type);
+                        result->push_back({type, edge.convert});
+                        type = edge.type;
+                    }
+                    std::reverse(result->begin(), result->end());
+                    return result;
                 }
-                queue.push_back({key.first, std::move(functions)});
+                queue.push_back(next);
             }
         }
         throw std::bad_any_cast();
     }
 
+    path_ptr composed_path(std::type_index target, std::type_index source) const
+    {
+        std::unique_lock lock(_mutex);
+        const key_type key{target, source};
+        if (auto found = _paths.find(key); found != _paths.end())
+        {
+            return found->second;
+        }
+        auto path = search(target, source, {});
+        _paths.emplace(key, path);
+        return path;
+    }
+
+  public:
+    void add(std::type_index target, std::type_index source, converter function)
+    {
+        std::unique_lock lock(_mutex);
+        _edges[source].insert_or_assign(target, function);
+        _paths.clear();
+    }
+
+    template <typename Derived, typename Base> void add_base()
+    {
+        using D = std::shared_ptr<Derived>;
+        using B = std::shared_ptr<Base>;
+        std::unique_lock lock(_mutex);
+        auto& up = _edges[typeid(D)];
+        auto& down = _edges[typeid(B)];
+        auto [it, inserted] = up.try_emplace(typeid(B), &convert_any<B, D>);
+        try
+        {
+            down.try_emplace(typeid(D), &convert_any<D, B>);
+        }
+        catch (...)
+        {
+            if (inserted)
+            {
+                up.erase(it);
+            }
+            throw;
+        }
+        _paths.clear();
+    }
+
     std::any convert(std::type_index target, const std::any& value) const
     {
-        const auto functions = path(target, value.type());
-        std::any converted = functions.front()(value);
-        for (std::size_t i = 1; i < functions.size(); ++i)
+        const std::type_index source = value.type();
+        converter direct = nullptr;
+        path_ptr path;
         {
-            converted = functions[i](converted);
+            std::shared_lock lock(_mutex);
+            if (auto edges = _edges.find(source); edges != _edges.end())
+            {
+                if (auto found = edges->second.find(target); found != edges->second.end())
+                {
+                    direct = found->second;
+                }
+            }
+            if (!direct)
+            {
+                if (auto found = _paths.find({target, source}); found != _paths.end())
+                {
+                    path = found->second;
+                }
+            }
         }
-        return converted;
+        if (direct)
+        {
+            return direct(value);
+        }
+        if (!path)
+        {
+            path = composed_path(target, source);
+        }
+
+        // A shorter path can narrow through a subclass the actual object does not implement.
+        // Exclude that intermediate type for this payload only. Never cache a value-dependent choice.
+        std::optional<std::vector<std::type_index>> excluded;
+        for (;;)
+        {
+            std::any converted;
+            const auto* input = &value;
+            for (const auto& edge : *path)
+            {
+                try
+                {
+                    converted = edge.convert(*input);
+                }
+                catch (const incompatible_pointer&)
+                {
+                    if (edge.type == target)
+                    {
+                        throw;
+                    }
+                    if (!excluded)
+                    {
+                        excluded.emplace();
+                    }
+                    excluded->push_back(edge.type);
+                    break;
+                }
+                if (edge.type == target)
+                {
+                    return converted;
+                }
+                input = &converted;
+            }
+            std::shared_lock lock(_mutex);
+            path = search(target, source, *excluded);
+        }
     }
 };
 
@@ -173,7 +337,6 @@ T any_cast(const std::any&&) = delete("a reference into a temporary std::any wou
 template <typename T, typename U> void register_any_type()
 {
     static_assert(!std::is_reference_v<T> && !std::is_reference_v<U>, "any conversions must own their values");
-    detail::registry().add(typeid(T), typeid(U), [](const std::any& value)
-                           { return std::any(vstd::cast<T>(std::any_cast<const U&>(value))); });
+    detail::registry().add(typeid(T), typeid(U), &detail::convert_any<T, U>);
 }
 } // namespace vstd

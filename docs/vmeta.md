@@ -1,6 +1,6 @@
-# Runtime reflection contract (API version 2)
+# Runtime reflection contract (API version 3)
 
-`vmeta.h` and `vany.h` can be included directly. No prerequisite `vhash.h` include is required.
+`vmeta.h` and `vany.h` can be included directly. No prerequisite `vhash.h` include is required. Version 3 changes the layout of reflected objects. Rebuild all consumers and plugins together before sharing objects across a binary boundary.
 
 ## Values and references
 
@@ -18,17 +18,21 @@ Value and const-reference parameters accept owned arguments. Exact const-referen
 
 Runtime signatures use the method name and normalized value types. Distinct value-type overloads are supported. Overloads differing only by reference or cv qualification are deliberately not separately dispatchable: duplicate registration in one metadata definition throws `std::invalid_argument`. Inherited and per-object overrides remain supported.
 
-Names must be unique. `V_META_NAMED(Type, Base, "namespace::Type", ...)` supplies an explicit stable name without changing the C++ class name. Existing unique `V_META` names remain unchanged for serialization compatibility. Duplicate names fail explicitly rather than resolving to the first unrelated type.
+Names must be unique. `V_META_NAMED(Type, Base, "namespace::Type", ...)` supplies an explicit stable name without changing the C++ class name. Existing unique `V_META` names remain unchanged for serialization compatibility. Duplicate names fail explicitly. A rejected registration leaves the existing name and inheritance conversions intact and publishes no new conversions.
 
 ## Object identity, storage, and threading
 
-Automatic shared-pointer conversions are registered in both directions for reflected inheritance edges. Conversion lookup can compose registered edges, including multi-level inheritance, independently of registration order. A direct conversion takes precedence over a composed path. User-supplied conversion callbacks execute after the registry lock is released.
+Automatic shared-pointer conversions are registered in both directions for reflected inheritance edges. Conversion lookup can compose registered edges, including multi-level inheritance, independently of registration order. A direct conversion takes precedence over a composed path. Composed paths are cached until the next registration. Conversions execute after the registry lock is released. If an intermediate shared-pointer downcast rejects the current object, lookup retries without that intermediate type for this value only.
 
-Conversion registration and metadata name-index access are synchronized. `meta::index()` returns an immutable shared snapshot, not a writable global map. The internal conversion registry is no longer exposed as an unordered_map.
+A registered conversion of a non-null shared pointer to an incompatible object type throws `std::bad_any_cast`. This also applies to elements of sets and maps. Validation completes before a reflected setter runs. An explicitly null pointer can still clear a compatible property. Direct `vstd::cast` retains its nullable result for callers probing a type.
 
-Static descriptors are shared. Copying a reflected object clones its dynamic property values and dynamic method descriptors; mutable lambda state is copied rather than unintentionally shared. Captures and values that themselves contain shared pointers retain their normal C++ sharing semantics. Custom dynamic descriptors must implement `clone()` to opt into copying.
+Conversion registration and metadata name-index access are synchronized. Use `meta::find_type(name)` for a single lookup. It returns an empty pointer for an unknown name. `meta::index()` copies the complete index into an immutable snapshot for enumeration.
 
-New dynamic properties are initialized before publication. Failed creation leaves no new visible property. This does not promise a strong exception guarantee for arbitrary user setters or assignment to an existing property.
+Each reflected hierarchy has one storage owner at its root. The first dynamic property or method allocates the maps. Access through a base or derived pointer sees the same dynamic state. Copying a reflected object copies its dynamic values and clones its dynamic method descriptors, including mutable lambda state. Captures and values that themselves contain shared pointers retain their normal C++ sharing semantics. Custom dynamic methods must implement `clone()` to opt into copying.
+
+Property descriptors use the object supplied to `get` or `set`. A cached dynamic descriptor can be reused with a compatible receiver that has the same property name and value type. Missing properties throw `std::out_of_range` and mismatched property types throw `std::invalid_argument`. Descriptors do not retain the original object or its value.
+
+Dynamic values are constructed before publication and replaced by swapping owned values. A copy-constructible value with a deleted assignment operator is valid. Failed construction preserves an existing value and leaves a new property absent. Arbitrary user setters supply their own exception guarantees.
 
 All object-facing reflection operations reject null object pointers. Reflection does not serialize arbitrary object mutations: concurrent access to an individual object's dynamic maps, mutable callable state, or user data still requires caller synchronization.
 
@@ -38,4 +42,4 @@ The non-standard `std::hash` specializations for standard-library pair types hav
 
 ## Validation
 
-`vmeta_regressions` directly includes `vmeta.h` and instantiates its public API, including concurrency and compile-time rejection checks. `vmeta_allocations` guards zero allocations for a cached integer method with a reused argument vector. Existing `vmeta_tests` assertions remain active in Release builds. Run CMake/CTest in Debug and Release and run the regression executable separately with address/undefined and thread sanitizers.
+`vmeta_regressions` directly includes `vmeta.h` and instantiates its public API, including concurrency and compile-time rejection checks. `vmeta_allocations` guards static-only construction and layout, cached integer invocation with a reused argument vector, inherited metadata enumeration, and the cost of composed conversions compared with the same direct conversions. Existing `vmeta_tests` assertions remain active in Release builds. Run CMake/CTest in Debug and Release and run the regression executable separately with address/undefined and thread sanitizers.
