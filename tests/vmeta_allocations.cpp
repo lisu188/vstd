@@ -72,6 +72,43 @@ int main()
     }
     const auto total = allocations.load() - before;
     std::cout << "cached integer invocations: " << total << " allocations / 1000 calls\n";
+    const auto metadata_for_calls = object->meta();
+    const auto type_name = metadata_for_calls->name();
+    const auto lookup_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (vstd::meta::find_type(type_name) != metadata_for_calls)
+        {
+            return 1;
+        }
+    }
+    const auto lookup_total = allocations.load() - lookup_before;
+    std::cout << "single metadata lookups: " << lookup_total << " allocations / 1000 calls\n";
+
+    // Account for standard libraries where std::any stores a shared_ptr on the heap.
+    const std::string method_name = "add";
+    const auto payload_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        const std::any receiver = object;
+        if (std::any_cast<const std::shared_ptr<AllocationSubject>&>(receiver) != object)
+        {
+            return 1;
+        }
+    }
+    const auto payload_total = allocations.load() - payload_before;
+    metadata_for_calls->invoke_method<int>(method_name, object, 41);
+    const auto named_before = allocations.load();
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (metadata_for_calls->invoke_method<int>(method_name, object, 41) != 42)
+        {
+            return 1;
+        }
+    }
+    const auto named_total = allocations.load() - named_before;
+    std::cout << "named integer invocations: " << named_total
+              << " allocations / 1000 calls, receiver payloads: " << payload_total << '\n';
     auto inherited = std::make_shared<InheritedAllocationSubject>();
     auto metadata = inherited->meta();
     std::size_t visited = 0;
@@ -119,5 +156,8 @@ int main()
               << " allocations / 1000 pairs\n";
     // Some standard libraries allocate for each shared_ptr stored in std::any.
     // Reusing a path must cost no more than transporting the same two payloads separately.
-    return compact && total == 0 && enumeration_total == 0 && visited == 4000 && composed_total <= direct_total ? 0 : 1;
+    return compact && total == 0 && lookup_total == 0 && named_total <= payload_total && enumeration_total == 0 &&
+                   visited == 4000 && composed_total <= direct_total
+               ? 0
+               : 1;
 }

@@ -418,6 +418,62 @@ void references()
     throws<std::bad_any_cast>([&] { vstd::any_cast<const long&>(owned); });
 }
 
+// A custom descriptor that implements only the vector-based invocation interface.
+class vector_method final : public vstd::method
+{
+  public:
+    std::string name() const override
+    {
+        return "external_method_with_a_long_name";
+    }
+    vstd::method_signature signature() const override
+    {
+        return vstd::method_signature::from<int>(name());
+    }
+    std::any invoke(const std::vector<std::any>& args) const override
+    {
+        return std::any_cast<std::shared_ptr<Subject>>(args.at(0))->number + std::any_cast<int>(args.at(1));
+    }
+    std::type_index object_type() const override
+    {
+        return typeid(Subject);
+    }
+    std::type_index return_type() const override
+    {
+        return typeid(int);
+    }
+    std::vector<std::type_index> argument_types() const override
+    {
+        return {typeid(int)};
+    }
+};
+
+void named_dispatch()
+{
+    auto object = std::make_shared<Subject>();
+    object->number = 7;
+    auto custom = std::make_shared<vector_method>();
+    vstd::meta metadata("External", nullptr, custom);
+    const auto name = custom->name();
+    const auto signature = custom->signature();
+    CHECK(metadata.find_method(signature, object) == custom);
+    CHECK(metadata.find_method<Subject, int>(name, object) == custom);
+    CHECK(!metadata.has_method<Subject, std::string>(name, object));
+    CHECK(metadata.invoke_method<int>(name, object, 19) == 26);
+
+    metadata.set_method<Subject, int, int>(name, object, [](Subject* self, int value) { return self->number - value; });
+    CHECK(metadata.find_method(signature, object) != custom);
+    CHECK(metadata.invoke_method<int>(name, object, 3) == 4);
+    metadata.set_method<Subject, int, const CountedValue&>("length", object, [](Subject*, const CountedValue& value)
+                                                           { return static_cast<int>(value.text.size()); });
+    CountedValue::copies = 0;
+    CHECK(metadata.invoke_method<int>("length", object, CountedValue{}) == 256);
+    CHECK(CountedValue::copies == 0);
+    const CountedValue original;
+    CHECK(metadata.invoke_method<int>("length", object, std::cref(original)) == 256);
+    CHECK(CountedValue::copies == 0);
+}
+
 void ownership()
 {
     vstd::register_any_type<CountedValue, CountedValue>();
@@ -1084,6 +1140,7 @@ int main()
         concurrent(std::make_index_sequence<8>());
         values();
         references();
+        named_dispatch();
         ownership();
         registration(std::make_index_sequence<32>());
         enumeration();

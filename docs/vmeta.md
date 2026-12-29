@@ -16,6 +16,8 @@ Value and const-reference parameters accept owned arguments. Exact const-referen
 
 `V_METHOD` supports const/non-const member functions, void shorthand, and a variadic argument list. Dynamic methods accept copyable mutable callables and member pointers. Empty `V_META(Type, Base)` declarations are valid.
 
+Named calls borrow the name and argument types for lookup and use a fixed-size argument array for the call. Built-in methods consume a span over that array. Existing custom descriptors implementing only `invoke(const std::vector<std::any>&)` still work through the default `invoke_span` adapter. Neither the array nor references into its payload survive the call.
+
 Runtime signatures use the method name and normalized value types. Distinct value-type overloads are supported. Overloads differing only by reference or cv qualification are deliberately not separately dispatchable: duplicate registration in one metadata definition throws `std::invalid_argument`. Inherited and per-object overrides remain supported.
 
 Names must be unique. `V_META_NAMED(Type, Base, "namespace::Type", ...)` supplies an explicit stable name without changing the C++ class name. Existing unique `V_META` names remain unchanged for serialization compatibility. Duplicate names fail explicitly. A rejected registration leaves the existing name and inheritance conversions intact and publishes no new conversions.
@@ -42,4 +44,4 @@ The non-standard `std::hash` specializations for standard-library pair types hav
 
 ## Validation
 
-`vmeta_regressions` directly includes `vmeta.h` and instantiates its public API, including concurrency and compile-time rejection checks. `vmeta_allocations` guards static-only construction and layout, cached integer invocation with a reused argument vector, inherited metadata enumeration, and the cost of composed conversions compared with the same direct conversions. Existing `vmeta_tests` assertions remain active in Release builds. Run CMake/CTest in Debug and Release and run the regression executable separately with address/undefined and thread sanitizers.
+`vmeta_regressions` directly includes `vmeta.h` and instantiates its public API, including concurrency and compile-time rejection checks. `vmeta_allocations` guards static-only construction and layout, single-name type lookup, named and cached integer invocation, inherited metadata enumeration, and the cost of composed conversions compared with the same direct conversions. Existing `vmeta_tests` assertions remain active in Release builds. Run CMake/CTest in Debug and Release and run the regression executable separately with address/undefined and thread sanitizers.

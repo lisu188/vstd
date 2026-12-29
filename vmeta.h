@@ -17,7 +17,9 @@
  */
 #pragma once
 #include "vany.h"
+#include <algorithm>
 #include <any>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <functional>
@@ -25,8 +27,10 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <typeindex>
@@ -57,11 +61,33 @@ struct method_signature
     }
     bool operator==(const method_signature&) const = default;
 };
+namespace detail
+{
+// Borrow the lookup key only for the duration of a find. Registered signatures own their storage.
+struct method_key
+{
+    std::string_view name;
+    std::span<const std::type_index> argument_types;
+
+    method_key(const method_signature& signature) : name(signature.name), argument_types(signature.argument_types) {}
+    method_key(std::string_view name, std::span<const std::type_index> types) : name(name), argument_types(types) {}
+};
+
+struct method_key_equal
+{
+    using is_transparent = void;
+    bool operator()(method_key left, method_key right) const
+    {
+        return left.name == right.name && std::ranges::equal(left.argument_types, right.argument_types);
+    }
+};
+} // namespace detail
 struct method_signature_hash
 {
-    std::size_t operator()(const method_signature& signature) const
+    using is_transparent = void;
+    std::size_t operator()(detail::method_key signature) const
     {
-        std::size_t seed = std::hash<std::string>()(signature.name);
+        std::size_t seed = std::hash<std::string_view>()(signature.name);
         for (const auto& type : signature.argument_types)
         {
             seed ^= type.hash_code() + 0x9e3779b9 + (seed << 6) + (seed >> 2);
@@ -80,6 +106,10 @@ class method
     virtual std::string name() const = 0;
     virtual method_signature signature() const = 0;
     virtual std::any invoke(const std::vector<std::any>& args) const = 0;
+    virtual std::any invoke_span(std::span<const std::any> args) const
+    {
+        return invoke(std::vector<std::any>(args.begin(), args.end()));
+    }
     virtual std::type_index object_type() const = 0;
     virtual std::type_index return_type() const = 0;
     virtual std::vector<std::type_index> argument_types() const = 0;
@@ -103,7 +133,8 @@ class property
     virtual std::type_index value_type() const = 0;
 };
 using property_map = std::unordered_map<std::string, std::shared_ptr<property>>;
-using method_map = std::unordered_map<method_signature, std::shared_ptr<method>, method_signature_hash>;
+using method_map =
+    std::unordered_map<method_signature, std::shared_ptr<method>, method_signature_hash, detail::method_key_equal>;
 namespace detail
 {
 struct dynamic_value
@@ -294,7 +325,7 @@ template <typename ObjectType, typename ReturnType = void, typename... ArgumentT
     std::string _name;
     using result_type = std::remove_cvref_t<ReturnType>;
     std::function<result_type(ObjectType*, ArgumentTypes...)> _func;
-    static void validate_arg_count(const std::vector<std::any>& args)
+    static void validate_arg_count(std::span<const std::any> args)
     {
         constexpr std::size_t expected_args = sizeof...(ArgumentTypes) + 1;
         if (args.size() != expected_args)
@@ -302,7 +333,7 @@ template <typename ObjectType, typename ReturnType = void, typename... ArgumentT
             throw std::invalid_argument("vstd::meta: method argument count mismatch");
         }
     }
-    static std::shared_ptr<ObjectType> object_from_args(const std::vector<std::any>& args)
+    static std::shared_ptr<ObjectType> object_from_args(std::span<const std::any> args)
     {
         auto object = vstd::any_cast<std::shared_ptr<ObjectType>>(args[0]);
         if (!object)
@@ -312,7 +343,7 @@ template <typename ObjectType, typename ReturnType = void, typename... ArgumentT
         return object;
     }
     template <std::size_t... Indexes>
-    std::any invoke_impl(const std::vector<std::any>& args, std::index_sequence<Indexes...>) const
+    std::any invoke_impl(std::span<const std::any> args, std::index_sequence<Indexes...>) const
     {
         auto object = object_from_args(args);
         std::tuple<meta_argument<ArgumentTypes>...> arguments{meta_argument<ArgumentTypes>(args[Indexes + 1])...};
@@ -354,6 +385,10 @@ template <typename ObjectType, typename ReturnType = void, typename... ArgumentT
         return method_signature(_name, argument_types());
     }
     std::any invoke(const std::vector<std::any>& args) const override
+    {
+        return invoke_span(args);
+    }
+    std::any invoke_span(std::span<const std::any> args) const override
     {
         validate_arg_count(args);
         return invoke_impl(args, std::index_sequence_for<ArgumentTypes...>());
@@ -612,9 +647,8 @@ class meta
             _add_one(props, methods, descriptor);
         }
     }
-    template <typename Map>
-    typename Map::mapped_type _find_static(std::shared_ptr<const Map> meta::* member,
-                                           const typename Map::key_type& key) const
+    template <typename Map, typename Key>
+    typename Map::mapped_type _find_static(std::shared_ptr<const Map> meta::* member, const Key& key) const
     {
         for (auto current = this; current; current = current->_super.get())
         {
@@ -674,8 +708,7 @@ class meta
     template <typename ObjectType, typename ReturnType, typename... ArgumentTypes>
     std::shared_ptr<method> _get_method_object(const std::shared_ptr<ObjectType>& ob, const std::string& name) const
     {
-        auto signature = method_signature::from<ArgumentTypes...>(name);
-        auto meth = find_method(signature, ob);
+        auto meth = find_method<ObjectType, ArgumentTypes...>(name, ob);
         if (!meth)
         {
             throw std::out_of_range("vstd::meta: method not found: " + name);
@@ -695,14 +728,18 @@ class meta
         validate_object(ob);
         owner(*ob).ensure().methods[meth->signature()] = std::move(meth);
     }
-    template <typename ObjectType, typename... ArgumentTypes>
-    static std::vector<std::any> _invoke_args(const std::shared_ptr<ObjectType>& object, const ArgumentTypes&... args)
+    template <typename ObjectType>
+    std::shared_ptr<method> _find_method(detail::method_key signature, const std::shared_ptr<ObjectType>& ob) const
     {
-        std::vector<std::any> result;
-        result.reserve(sizeof...(args) + 1);
-        result.emplace_back(object);
-        (result.emplace_back(args), ...);
-        return result;
+        validate_object(ob);
+        if (const auto* data = owner(*ob).get())
+        {
+            if (auto meth = data->methods.find(signature); meth != data->methods.end())
+            {
+                return meth->second;
+            }
+        }
+        return _find_static(&meta::_methods, signature);
     }
     template <typename Map, typename DynamicMap>
     static detail::meta_snapshot<Map> _collect(const detail::dynamic_data* data,
@@ -779,20 +816,14 @@ class meta
     template <typename ObjectType>
     std::shared_ptr<method> find_method(const method_signature& signature, const std::shared_ptr<ObjectType>& ob) const
     {
-        validate_object(ob);
-        if (const auto* data = owner(*ob).get())
-        {
-            if (auto meth = data->methods.find(signature); meth != data->methods.end())
-            {
-                return meth->second;
-            }
-        }
-        return _find_static(&meta::_methods, signature);
+        return _find_method(signature, ob);
     }
     template <typename ObjectType, typename... ArgumentTypes>
     std::shared_ptr<method> find_method(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
     {
-        return find_method(method_signature::from<ArgumentTypes...>(name), ob);
+        static const std::array<std::type_index, sizeof...(ArgumentTypes)> types{
+            std::type_index(typeid(detail::meta_value_t<ArgumentTypes>))...};
+        return _find_method({name, types}, ob);
     }
     template <typename ObjectType, typename PropertyType>
         requires detail::MetaPropertyValue<PropertyType>
@@ -822,8 +853,10 @@ class meta
         requires(!std::is_reference_v<ReturnType>)
     ReturnType invoke_method(const std::string& name, const std::shared_ptr<ObjectType>& t, ArgumentTypes... args) const
     {
-        auto result =
-            _get_method_object<ObjectType, ReturnType, ArgumentTypes...>(t, name)->invoke(_invoke_args(t, args...));
+        const auto meth = _get_method_object<ObjectType, ReturnType, ArgumentTypes...>(t, name);
+        const std::array<std::any, sizeof...(ArgumentTypes) + 1> arguments{
+            std::any(t), std::any(std::forward<ArgumentTypes>(args))...};
+        auto result = meth->invoke_span(arguments);
         if constexpr (!std::same_as<ReturnType, void>)
         {
             return vstd::any_cast<ReturnType>(std::move(result));
@@ -920,7 +953,7 @@ class meta
     template <typename ObjectType, typename... ArgumentTypes>
     bool has_method(const std::string& name, const std::shared_ptr<ObjectType>& ob) const
     {
-        return has_method(method_signature::from<ArgumentTypes...>(name), ob);
+        return static_cast<bool>(find_method<ObjectType, ArgumentTypes...>(name, ob));
     }
 };
 namespace detail
@@ -953,9 +986,9 @@ std::any& dynamic_property_impl<ObjectType, PropertyType>::value_for(const std::
 #define V_META_NAMED(CLASS, SUPER, META_NAME, ...)                                                                     \
   private:                                                                                                             \
     friend class vstd::meta;                                                                                           \
-    VSTD_META_NO_UNIQUE_ADDRESS std::conditional_t<                                                                    \
-        std::same_as<SUPER, vstd::meta::empty>, vstd::detail::dynamic_owner, vstd::detail::inherited_storage<CLASS>>   \
-        _dynamic_state;                                                                                                \
+    [[maybe_unused]] VSTD_META_NO_UNIQUE_ADDRESS                                                                       \
+        std::conditional_t<std::same_as<SUPER, vstd::meta::empty>, vstd::detail::dynamic_owner,                        \
+                           vstd::detail::inherited_storage<CLASS>> _dynamic_state;                                     \
                                                                                                                        \
   public:                                                                                                              \
     using meta_type = CLASS;                                                                                           \
